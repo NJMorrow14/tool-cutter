@@ -1,9 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// "Capture tools" (Nolan, 2026-10-13: "take pictures of each tool in the app one by one and they automatically
-/// outline. Users can use their fingers to retrace incorrect portions of the outline ..."). One screen that loops:
-/// aim -> shutter -> automatic outline -> finger corrections -> name + thickness -> save -> next tool.
+/// "Add a tool" (Nolan, 2026-12-10: "simply take an overhead photo of a tool, then it will be outlined on their
+/// phone, which they can adjust ... by just outlining with their finger. Then they can name the tool and add it to
+/// their toolset"). One screen that loops: aim -> shutter -> automatic outline -> finger corrections -> name -> next.
 struct ToolCaptureView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var uploads: PendingUploads
@@ -11,24 +11,10 @@ struct ToolCaptureView: View {
     @StateObject private var model = ToolCaptureModel()
     @State private var toast: String?
     @State private var toastRun = 0
-    @State private var openToolboard: URL?
-    @State private var choosingJob = false
 
     var body: some View {
-        Group {
-            if settings.currentJobId == nil || choosingJob {
-                JobPickerView { choosingJob = false }
-            } else {
-                capture
-            }
-        }
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(item: $openToolboard) { url in
-            ReviewWebView(url: url, title: settings.currentJobName ?? "Toolboard")
-        }
+        capture.navigationBarTitleDisplayMode(.inline)
     }
-
-    private var jobName: String { settings.currentJobName ?? "this job" }
 
     private var capture: some View {
         ZStack {
@@ -50,7 +36,7 @@ struct ToolCaptureView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .navigationTitle(model.phase == .aiming ? "Capture tools" : "Outline")
+        .navigationTitle(model.phase == .aiming ? "Add a tool" : "Fix the outline")
         .toolbarBackground(.black, for: .navigationBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
         .onAppear { if model.phase == .aiming { controller.start() } }
@@ -61,12 +47,10 @@ struct ToolCaptureView: View {
             if new == .aiming && old != .aiming { controller.start() }
             if old == .processing && new == .editing { controller.stop() }
         }
-        .task(id: settings.currentJobId) {
-            if let id = settings.currentJobId { await model.refreshCount(jobId: id, settings: settings, uploads: uploads) }
-        }
+        .task { await model.refreshCount(settings: settings, uploads: uploads) }
         .sheet(isPresented: Binding(get: { model.phase == .details || model.phase == .saving },
                                     set: { if !$0 && model.phase == .details { model.phase = .editing } })) {
-            ToolDetailsSheet(model: model, jobName: jobName) { name, thickness, longest in
+            ToolDetailsSheet(model: model) { name, thickness, longest in
                 Task { await save(name: name, thickness: thickness, longest: longest) }
             }
             .environmentObject(settings)
@@ -88,10 +72,6 @@ struct ToolCaptureView: View {
                 HStack {
                     lidarLine
                     Spacer()
-                    Button { choosingJob = true } label: {
-                        Label(jobName, systemImage: "folder").lineLimit(1)
-                    }
-                    .font(.footnote.weight(.semibold)).foregroundStyle(.white)
                 }
                 .padding(10)
                 .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
@@ -102,13 +82,15 @@ struct ToolCaptureView: View {
                 Spacer()
                 LevelGauge(tilt: controller.tiltDegrees, offset: controller.tiltOffset)
                 Spacer()
-                Text("Lay the tool on a flat, plain surface. Fill the frame. Hold level.")
-                    .font(.footnote).foregroundStyle(.white).multilineTextAlignment(.center)
+                Text(tooClose
+                     ? String(format: "Lift the phone higher — %.0f cm now, at least %.0f cm needed.", controller.cameraHeightMm / 10, ToolCaptureModel.minCameraHeightMm / 10)
+                     : String(format: "One tool on a flat, plain surface. Hold the phone level, straight above it, %.0f cm or more.", ToolCaptureModel.minCameraHeightMm / 10))
+                    .font(.footnote.weight(tooClose ? .bold : .regular)).foregroundStyle(tooClose ? .orange : .white).multilineTextAlignment(.center)
                     .padding(8).background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
                 HStack(alignment: .center) {
                     counter.frame(maxWidth: .infinity, alignment: .leading)
                     shutterButton
-                    toolboardButton.frame(maxWidth: .infinity, alignment: .trailing)
+                    Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
                 }
                 uploadLine
             }
@@ -122,8 +104,15 @@ struct ToolCaptureView: View {
         let color: Color
         if !CaptureController.supportsDepth { text = "No LiDAR · type sizes"; color = .orange }
         else if !controller.hasDepth || cm == 0 { text = "LiDAR · looking…"; color = .white.opacity(0.7) }
+        else if tooClose { text = String(format: "Too close · %.0f cm", cm); color = .orange }
         else { text = String(format: "LiDAR · %.0f cm", cm); color = .green }
         return Label(text, systemImage: "ruler").font(.footnote.weight(.semibold)).foregroundStyle(color)
+    }
+
+    /// LiDAR says the phone is nearer the surface than the minimum. No reading = not too close (never block on it).
+    private var tooClose: Bool {
+        CaptureController.supportsDepth && controller.hasDepth && controller.cameraHeightMm > 0
+            && controller.cameraHeightMm < ToolCaptureModel.minCameraHeightMm
     }
 
     private var shutterButton: some View {
@@ -135,28 +124,18 @@ struct ToolCaptureView: View {
                 Circle().fill(.white).frame(width: 66, height: 66)
                 Circle().stroke(.white, lineWidth: 4).frame(width: 80, height: 80)
             }
+            .opacity(tooClose ? 0.3 : 1)
         }
-        .disabled(controller.isCapturing || !CaptureController.isSupported)
+        .disabled(controller.isCapturing || !CaptureController.isSupported || tooClose)
         .accessibilityLabel("Take photo")
     }
 
     private var counter: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("\(model.toolsInJob)").font(.title2.weight(.bold).monospacedDigit())
-            Text("tool\(model.toolsInJob == 1 ? "" : "s") in \(jobName)").font(.caption2).lineLimit(2)
+            Text("\(model.toolCount)").font(.title2.weight(.bold).monospacedDigit())
+            Text("in your toolset").font(.caption2).lineLimit(2)
         }
         .foregroundStyle(.white)
-    }
-
-    @ViewBuilder private var toolboardButton: some View {
-        if let id = settings.currentJobId, !id.hasPrefix("local-") {
-            Button { openToolboard = settings.toolboardURL(jobId: id) } label: {
-                VStack(spacing: 2) { Image(systemName: "square.grid.3x3"); Text("Toolboard").font(.caption2) }
-            }
-            .foregroundStyle(.white)
-        } else {
-            Color.clear.frame(width: 1, height: 1)
-        }
     }
 
     @ViewBuilder private var uploadLine: some View {
@@ -238,22 +217,20 @@ struct ToolCaptureView: View {
     // MARK: - save
 
     private func save(name: String, thickness: Double?, longest: Double?) async {
-        guard let jobId = settings.currentJobId else { return }
-        guard let saved = await model.save(name: name, thicknessMm: thickness, longestSideMm: longest, jobId: jobId,
-                                           jobName: jobName, uploads: uploads, settings: settings) else { return }
+        guard let saved = await model.save(name: name, thicknessMm: thickness, longestSideMm: longest,
+                                           uploads: uploads, settings: settings) else { return }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         toastRun += 1
         let run = toastRun
-        withAnimation { toast = "Saved \(saved) · \(model.toolsInJob) in \(jobName)" }
+        withAnimation { toast = "\(saved) added to your toolset" }
         try? await Task.sleep(nanoseconds: 2_500_000_000)
         if run == toastRun { withAnimation { toast = nil } }
     }
 }
 
-/// Name, thickness, (longest side when there is no LiDAR scale), and Save.
+/// Name the tool and add it. Thickness is prefilled from LiDAR; "longest side" appears only when there is no LiDAR scale.
 struct ToolDetailsSheet: View {
     @ObservedObject var model: ToolCaptureModel
-    let jobName: String
     var onSave: (_ name: String, _ thicknessMm: Double?, _ longestSideMm: Double?) -> Void
     @State private var name = ""
     @State private var thickness = ""
@@ -267,7 +244,7 @@ struct ToolDetailsSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Tool \(model.toolsInJob + 1)", text: $name).focused($focused)
+                    TextField("Name (e.g. Drill)", text: $name).focused($focused)
                     HStack {
                         Text("Thickness")
                         Spacer()
@@ -285,8 +262,10 @@ struct ToolDetailsSheet: View {
                 } footer: {
                     VStack(alignment: .leading, spacing: 4) {
                         if thicknessValue == nil {
-                            Text("No thickness — you can save anyway and set it on the website; the pocket depth needs it.")
+                            Text("No thickness — you can add it later on the website. It sets how deep the pocket is.")
                                 .foregroundStyle(.orange)
+                        } else if let m = model.measuredThicknessMm, thicknessValue == m {
+                            Text("Thickness measured by LiDAR — change it if it looks wrong.")
                         }
                         Text(model.scaleStatus.isEmpty ? "Measuring…" : model.scaleStatus)
                         if !model.hasLidarScale && longestValue == nil {
@@ -298,22 +277,26 @@ struct ToolDetailsSheet: View {
                     }
                 }
                 Section {
-                    LabeledContent("Job", value: jobName)
-                }
-                Section {
                     Button {
                         onSave(name, thicknessValue, longestValue)
                     } label: {
                         HStack {
                             Spacer()
-                            if model.phase == .saving { ProgressView() } else { Text("Save tool").font(.headline) }
+                            if model.phase == .saving { ProgressView() } else { Text("Add to toolset").font(.headline) }
                             Spacer()
                         }
                     }
                     .disabled(model.phase == .saving)
                 }
             }
-            .navigationTitle("Tool details")
+            .navigationTitle("Name this tool")
+            .onAppear {
+                focused = true
+                if thickness.isEmpty, let m = model.measuredThicknessMm { thickness = String(Int(m)) }
+            }
+            .onChange(of: model.measuredThicknessMm) { _, m in
+                if thickness.isEmpty, let m { thickness = String(Int(m)) }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Back") { model.phase = .editing }.disabled(model.phase == .saving) }

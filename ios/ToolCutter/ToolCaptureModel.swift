@@ -7,7 +7,7 @@ import Combine
 import simd
 
 /// One tool at a time (docs/tool-library.md, "Phone"): shutter -> automatic outline -> finger corrections ->
-/// name + thickness -> save into the current job -> next tool.
+/// name -> saved into the toolset -> next tool. The thickness is measured by LiDAR and can be corrected.
 ///
 /// Degrade, don't block: no LiDAR -> type the longest side; no SAM -> corrections are geometric (+ edge snap);
 /// no Vision result -> SAM box prompt, then "tap the tool", then "draw around it"; no network -> queued on disk.
@@ -32,7 +32,15 @@ final class ToolCaptureModel: ObservableObject {
     @Published private(set) var encodedForCurrentPhoto = false
     @Published private(set) var samStatus = "loading"          // loading | ready | unavailable
     @Published private(set) var canUndo = false
-    @Published var toolsInJob = 0
+    /// Tools in the toolset (the server's count plus what is still queued on the phone).
+    @Published var toolCount = 0
+
+    /// The camera must be at least this far above the surface. Closer, a tool that stands up off the table looks
+    /// bigger than it is (its top is nearer the lens than the table the scale is measured on) and the pocket comes
+    /// out the wrong size. Enforced only when LiDAR is actually reporting a height — no reading never blocks.
+    static let minCameraHeightMm: Double = 500
+    /// How far the tool stands above the surface, from the LiDAR depth (nil = not measurable); prefills "Thickness".
+    @Published private(set) var measuredThicknessMm: Double?
     @Published private(set) var lastMethod: OutlineCorrection.Method?
 
     private(set) var visionMask: BitMask?
@@ -156,6 +164,7 @@ final class ToolCaptureModel: ObservableObject {
         still = nil; workImage = nil; workIntrinsics = nil; outline = nil; automaticOutline = nil; visionMask = nil
         undoStack = []; canUndo = false; gradient = nil; tapPoints = []; outlineFromTaps = false
         plane = nil; hasLidarScale = false; scaleStatus = ""; encodedForCurrentPhoto = false; lastMethod = nil
+        measuredThicknessMm = nil
         busy = false; findingOutline = false
         encodeTask = nil
     }
@@ -286,6 +295,7 @@ final class ToolCaptureModel: ObservableObject {
         if let p, p.inlierFraction >= 0.3, p.tiltDeg <= 25 {
             plane = p
             hasLidarScale = true
+            measuredThicknessMm = Self.measureThickness(s, workK: workIntrinsics, toolMask: outline?.mask, plane: p)
             scaleStatus = String(format: "Scale from LiDAR · %.0f mm · tilt %.0f°", p.distanceM * 1000, p.tiltDeg)
         } else {
             plane = nil
@@ -335,20 +345,27 @@ final class ToolCaptureModel: ObservableObject {
     // MARK: - Save
 
     /// Builds the ToolRecord + photo, queues it (disk first), and kicks an upload. Returns the saved name.
-    func save(name rawName: String, thicknessMm: Double?, longestSideMm: Double?, jobId: String, jobName: String,
+    func save(name rawName: String, thicknessMm: Double?, longestSideMm: Double?,
               uploads: PendingUploads, settings: AppSettings) async -> String? {
         guard let poly = polygonMm(thicknessMm: thicknessMm, longestSideMm: longestSideMm), let s = still else {
             hint = "There is no outline to save yet."
             return nil
         }
         phase = .saving
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Tool \(toolsInJob + 1)" : String(rawName.prefix(80))
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Tool \(toolCount + 1)" : String(rawName.prefix(80))
         let id = Self.newToolId()
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
         iso.timeZone = TimeZone(identifier: "UTC")
+        // The same outline in the UPLOADED photo's pixels (the photo goes up at <= 2000 px, the outline was drawn on
+        // the <= 2048 px working copy): the server pairs it with polygon_mm, point for point, to learn how this photo
+        // maps to millimetres, so the outline can be redrawn on the website later.
+        let uploadLong = Double(min(2000, max(s.image.width, s.image.height)))
+        let toUpload = uploadLong / Double(max(1, max(Int(imageSize.width), Int(imageSize.height))))
+        let outlinePx = (outline?.ring ?? []).map { [round2(Double($0.x) * toUpload), round2(Double($0.y) * toUpload)] }
         let record: [String: Any] = [
             "id": id, "name": name,
+            "outline_px": outlinePx,
             "thickness_mm": thicknessMm.map { $0 as Any } ?? NSNull(),
             "polygon_mm": poly.ring.map { [round2(Double($0.x)), round2(Double($0.y))] },
             "captured_at": iso.string(from: capturedAt),
@@ -365,13 +382,13 @@ final class ToolCaptureModel: ObservableObject {
             return nil
         }
         do {
-            try uploads.enqueue(toolId: id, jobId: jobId, jobName: jobName, toolJSON: json, photoJPEG: jpeg)
+            try uploads.enqueue(toolId: id, toolJSON: json, photoJPEG: jpeg)
         } catch {
             hint = "Could not save on the phone: \(error.localizedDescription)"
             phase = .details
             return nil
         }
-        toolsInJob += 1
+        toolCount += 1
         uploads.flush(settings: settings)
         photoToken += 1
         clearPhoto()
@@ -380,14 +397,12 @@ final class ToolCaptureModel: ObservableObject {
         return name
     }
 
-    /// "N tools in <job>": the server's count plus what is still queued here; offline, the queue alone is a floor.
-    func refreshCount(jobId: String, settings: AppSettings, uploads: PendingUploads) async {
-        let queued = uploads.pending(forJob: jobId)
-        if jobId.hasPrefix("local-") { toolsInJob = queued; return }
-        if let tools = try? await LibraryClient(base: settings.apiBase).listTools(jobId: jobId) {
-            toolsInJob = tools.count + uploads.pending(forJob: jobId)
+    /// "N tools in your toolset": the server's count plus what is still queued here; offline, the queue is a floor.
+    func refreshCount(settings: AppSettings, uploads: PendingUploads) async {
+        if let tools = try? await LibraryClient(base: settings.apiBase).toolset() {
+            toolCount = tools.count + uploads.pendingCount
         } else {
-            toolsInJob = max(toolsInJob, queued)
+            toolCount = max(toolCount, uploads.pendingCount)
         }
     }
 
@@ -441,7 +456,7 @@ final class ToolCaptureModel: ObservableObject {
         return ok ? OutlineEngine.gradientMagnitude(gray: gray, width: w, height: h) : nil
     }
 
-    /// Vision's foreground instance mask (iOS 17): the instance under the image centre, else the largest, at image size.
+    /// Vision's foreground instance mask (iOS 17): the instance that best fills the MIDDLE of the photo, at image size.
     nonisolated static func foregroundMask(_ img: CGImage) -> BitMask? {
         let req = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cgImage: img, orientation: .up, options: [:])
@@ -453,13 +468,29 @@ final class ToolCaptureModel: ObservableObject {
         let lw = CVPixelBufferGetWidth(labels), lh = CVPixelBufferGetHeight(labels), lrb = CVPixelBufferGetBytesPerRow(labels)
         var chosen: Int?
         if let base = CVPixelBufferGetBaseAddress(labels)?.assumingMemoryBound(to: UInt8.self) {
-            let c = Int(base[(lh / 2) * lrb + lw / 2])
-            if c != 0, obs.allInstances.contains(c) { chosen = c }
-            if chosen == nil {
-                var counts = [Int](repeating: 0, count: 256)
-                for y in 0..<lh { for x in 0..<lw { counts[Int(base[y * lrb + x])] += 1 } }
-                chosen = obs.allInstances.max { counts[min(255, $0)] < counts[min(255, $1)] }
+            // The tool is the thing in the MIDDLE. Every pixel votes for its instance with a weight that falls off
+            // from the image centre (Gaussian, sigma = 22 % of the short side), so a big object at the edge of the
+            // frame loses to a smaller one in the middle, and an L-shaped tool whose exact centre pixel is bare
+            // table still wins. An instance cut off by the frame edge is halved again: the subject is rarely cropped.
+            var score = [Double](repeating: 0, count: 256)
+            var onEdge = [Bool](repeating: false, count: 256)
+            let cx = Double(lw) / 2, cy = Double(lh) / 2
+            let sigma = 0.22 * Double(min(lw, lh)), k = 1 / (2 * sigma * sigma)
+            for y in 0..<lh {
+                let dy = Double(y) + 0.5 - cy
+                for x in 0..<lw {
+                    let l = Int(base[y * lrb + x])
+                    if l == 0 { continue }
+                    let dx = Double(x) + 0.5 - cx
+                    score[l] += exp(-(dx * dx + dy * dy) * k)
+                    if x == 0 || y == 0 || x == lw - 1 || y == lh - 1 { onEdge[l] = true }
+                }
             }
+            let rated: (Int) -> Double = { score[$0] * (onEdge[$0] ? 0.5 : 1) }
+            chosen = obs.allInstances.filter { $0 > 0 && $0 < 256 }.max { rated($0) < rated($1) }
+            // Nothing Vision found reaches the middle (under 2 % of the central weight): those are bystanders at the
+            // edges. Return nothing, so the caller asks SAM about the centre instead of tracing one of them.
+            if let c = chosen, rated(c) < 0.02 * 2 * Double.pi * sigma * sigma { chosen = nil }
         }
         CVPixelBufferUnlockBaseAddress(labels, .readOnly)
         guard let inst = chosen,
@@ -479,6 +510,31 @@ final class ToolCaptureModel: ObservableObject {
             }
         }
         return m.count > 0 ? m : nil
+    }
+
+    /// How far the tool stands above the surface it lies on, in mm: the 90th percentile height of the LiDAR samples
+    /// whose ray lands on the tool in the photo (the same mapping as `fitScalePlane`). nil when there are too few
+    /// samples or the tool is thinner than the sensor can tell from the table (~4 mm) — then the field stays empty.
+    nonisolated static func measureThickness(_ s: CaptureController.StillCapture, workK: CameraIntrinsics?, toolMask: BitMask?, plane: Plane) -> Double? {
+        guard let depth = s.depth, let dK = s.depthIntrinsics, let workK, let m = toolMask, s.depthWidth > 0, s.depthHeight > 0 else { return nil }
+        let dw = s.depthWidth, dh = s.depthHeight
+        var heights = [Double]()
+        for y in 0..<dh {
+            for x in 0..<dw {
+                let z = Double(depth[y * dw + x])
+                guard z.isFinite, z > 0 else { continue }
+                let X = (Double(x) - dK.cx) / dK.fx, Y = (Double(y) - dK.cy) / dK.fy
+                let u = Int(floor(workK.fx * X + workK.cx + 0.5)), v = Int(floor(workK.fy * Y + workK.cy + 0.5))
+                guard u >= 0, v >= 0, u < m.width, v < m.height, m[u, v] != 0 else { continue }
+                // the plane's normal points at the camera, so a point above the surface has dot(n, P) - d > 0
+                let h = (simd_dot(plane.normal, SIMD3<Double>(X * z, Y * z, z)) - plane.d) * 1000
+                if h > 0 { heights.append(h) }
+            }
+        }
+        guard heights.count >= 30 else { return nil }
+        heights.sort()
+        let t = heights[min(heights.count - 1, Int(Double(heights.count) * 0.9))]
+        return t >= 4 && t <= 300 ? t.rounded() : nil
     }
 
     /// Fit the surface the tool lies on: depth pixels whose RAY lands on the tool in the photo are excluded (mapped

@@ -47,6 +47,7 @@ from flask_cors import CORS
 
 from toolcutter import calibration, capture as capmod, cleanup as cleanupmod, geometry, photogrammetry as pgm, recognize, relief as reliefmod, scan as scanmod
 from toolcutter import library as libmod
+from toolcutter import holder as holdermod
 from toolcutter.registration import floor_alignment, warp_translation
 from toolcutter.tool_views import choose_tool_frame, coverage_report, discovery_windows
 from toolcutter.exporters import layout_to_dxf, layout_to_stl, layout_to_svg, layout_tools_to_stl
@@ -59,7 +60,7 @@ log = logging.getLogger("toolcutter")
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 400 * 1024 * 1024
-CORS(app, resources={r"/api/*": {"origins": "*"}, r"/health": {"origins": "*"}}, expose_headers=["Content-Disposition"])
+CORS(app, resources={r"/api/*": {"origins": "*"}, r"/health": {"origins": "*"}}, expose_headers=["Content-Disposition", "X-Holder-Info"])
 
 STORE = SessionStore()
 SEGMENTER = Segmenter()
@@ -2194,6 +2195,165 @@ def library_delete_tool(tool_id: str):
     return Response(status=204)
 
 
+@app.get("/api/library/tools/<tool_id>/outline")
+def library_tool_outline(tool_id: str):
+    out = libmod.tool_outline(LIBRARY_DIR, tool_id)
+    out["smart"] = bool(SEGMENTER.available)
+    return jsonify(out)
+
+
+@app.post("/api/library/tools/<tool_id>/segment")
+def library_tool_segment(tool_id: str):
+    """Outline what is on the tool's photo -> {outline_px}. {box: [x0, y0, x1, y1]} = the thing inside this rough box
+    (the reliable one: a tool made of several parts comes back whole); {points: [[x, y, 1 | 0], ...]} = this (1) /
+    not this (0), alone or to correct a box."""
+    if not SEGMENTER.available:
+        raise ApiError("The outlining model is not installed on this server — draw the outline by hand", 503)
+    body = _json_body()
+    pts, box = body.get("points") or [], body.get("box")
+    if not isinstance(pts, list) or len(pts) > 40:
+        raise ApiError("Send points: [[x, y, 1 | 0], ...]")
+    try:
+        arr = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+        if box is not None:
+            b = np.asarray(box, dtype=np.float64).reshape(4)
+            box = [min(b[0], b[2]), min(b[1], b[3]), max(b[0], b[2]), max(b[1], b[3])]
+    except (TypeError, ValueError):
+        raise ApiError("Send points: [[x, y, 1 | 0], ...] and/or box: [x0, y0, x1, y1]") from None
+    if not np.isfinite(arr).all() or (box is not None and not np.isfinite(box).all()):
+        raise ApiError("Send finite numbers")
+    if box is None and not (arr[:, 2] == 1).any():
+        raise ApiError("Click on the tool at least once")
+    if box is not None and (box[2] - box[0] < 8 or box[3] - box[1] < 8):
+        raise ApiError("Drag a bigger box around the tool")
+    td, rec = libmod.find_tool(LIBRARY_DIR, tool_id)
+    img = cv2.imread(str(td / "photo.jpg"), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ApiError("This tool has no photo", 404)
+    SEGMENTER.set_image(f"library:{tool_id}:{rec.get('created')}", img)
+    mask = SEGMENTER.predict([(float(x), float(y)) for x, y, _ in arr] or None, [int(l) for l in arr[:, 2]] or None,
+                             box=box, whole=box is None and len(arr) == 1)
+    mask = clean_mask(mask, [(float(x), float(y)) for x, y, l in arr if l == 1])
+    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        raise ApiError("Nothing found there — click the middle of the tool", 422)
+    c = max(contours, key=cv2.contourArea)
+    c = cv2.approxPolyDP(c, 0.75, True).reshape(-1, 2).astype(np.float64) + 0.5
+    if len(c) < 3 or cv2.contourArea(c.astype(np.float32)) < 100:
+        raise ApiError("Nothing found there — click the middle of the tool", 422)
+    return jsonify({"outline_px": np.round(c, 1).tolist()})
+
+
+def _ring_mask(ring: np.ndarray, h: int, w: int) -> np.ndarray:
+    m = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(m, [np.int32(np.round(ring))], 1)
+    return m
+
+
+def _mask_ring(mask: np.ndarray) -> Optional[np.ndarray]:
+    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return None
+    c = max(contours, key=cv2.contourArea)
+    c = cv2.approxPolyDP(c, 0.75, True).reshape(-1, 2).astype(np.float64) + 0.5
+    return c if len(c) >= 3 and cv2.contourArea(c.astype(np.float32)) >= 100 else None
+
+
+def refine_with_stroke(key: str, img: np.ndarray, literal: np.ndarray, stroke: np.ndarray) -> Tuple[np.ndarray, str]:
+    """A hand-drawn correction is a HINT, not the answer (same idea as the phone's OutlineCorrection). `literal` is the
+    outline with the stroke spliced in as drawn. The stroke tells the model where the edge is and which side is tool:
+    points just inside it are "this", points just outside "not this". The model's answer replaces the outline only
+    inside a corridor around the stroke, and only if its edge there really runs along the stroke — otherwise the
+    line is kept as drawn. -> (outline_px, "model" | "drawn")."""
+    h, w = img.shape[:2]
+    r = float(min(60.0, max(14.0, 0.022 * max(h, w))))            # corridor half-width, px
+    lit = _ring_mask(literal, h, w)
+    line = np.zeros((h, w), np.uint8)
+    cv2.polylines(line, [np.int32(np.round(stroke))], False, 1, 1)
+    to_stroke = cv2.distanceTransform(1 - line, cv2.DIST_L2, 5)
+    corridor = to_stroke <= r
+
+    # prompts: pairs straddling the stroke, + anchors deep inside the tool away from the edit
+    seg = np.hypot(*np.diff(stroke, axis=0).T)
+    along = np.r_[0.0, np.cumsum(seg)]
+    if along[-1] < 4:
+        return literal, "drawn"
+    n = int(min(6, max(2, along[-1] // (2.5 * r))))
+    pts: List[Tuple[float, float]] = []
+    labels: List[int] = []
+    inside = lambda p: 0 <= p[0] < w and 0 <= p[1] < h and bool(lit[int(p[1]), int(p[0])])
+    for t in (np.arange(n) + 0.5) / n * along[-1]:
+        p = np.array([np.interp(t, along, stroke[:, 0]), np.interp(t, along, stroke[:, 1])])
+        a = np.array([np.interp(max(0, t - r), along, stroke[:, 0]), np.interp(max(0, t - r), along, stroke[:, 1])])
+        b = np.array([np.interp(min(along[-1], t + r), along, stroke[:, 0]), np.interp(min(along[-1], t + r), along, stroke[:, 1])])
+        d = b - a
+        if np.hypot(*d) < 1e-6:
+            continue
+        nrm = np.array([-d[1], d[0]]) / np.hypot(*d)
+        p1, p2 = p + 0.6 * r * nrm, p - 0.6 * r * nrm
+        if inside(p1) != inside(p2):
+            fg, bg = (p1, p2) if inside(p1) else (p2, p1)
+            pts += [tuple(fg), tuple(bg)]
+            labels += [1, 0]
+    deep = cv2.distanceTransform((lit & ~corridor).astype(np.uint8), cv2.DIST_L2, 5)
+    for _ in range(2):
+        _, best, _, at = cv2.minMaxLoc(deep)
+        if best < 3:
+            break
+        pts.append((float(at[0]), float(at[1])))
+        labels.append(1)
+        cv2.circle(deep, at, int(best) + 2, 0, -1)
+    if 1 not in labels or 0 not in labels:
+        return literal, "drawn"
+    ys, xs = np.nonzero(lit | line)
+    box = [max(0, xs.min() - r), max(0, ys.min() - r), min(w - 1, xs.max() + r), min(h - 1, ys.max() + r)]
+
+    SEGMENTER.set_image(key, img)
+    sam = clean_mask(SEGMENTER.predict(pts, labels, box=box), [p for p, l in zip(pts, labels) if l == 1])
+    merged = np.where(corridor, sam, lit.astype(bool))
+    merged = clean_mask(merged, [p for p, l in zip(pts, labels) if l == 1][-2:])
+    ring = _mask_ring(merged)
+    if ring is None:
+        return literal, "drawn"
+    # does the model's edge inside the corridor follow the stroke? (not the corridor's own rim: that is "no edge here")
+    edge = np.zeros((h, w), np.uint8)
+    cv2.polylines(edge, [np.int32(np.round(ring))], True, 1, 1)
+    run = (edge > 0) & (to_stroke <= 0.85 * r)
+    if run.sum() < 0.5 * along[-1]:
+        return literal, "drawn"
+    to_edge = cv2.distanceTransform(1 - run.astype(np.uint8), cv2.DIST_L2, 5)
+    covered = float((to_edge[line > 0] <= 0.85 * r).mean())
+    if float(to_stroke[run].mean()) > 0.7 * r or covered < 0.7:
+        return literal, "drawn"
+    return ring, "model"
+
+
+@app.post("/api/library/tools/<tool_id>/refine")
+def library_tool_refine(tool_id: str):
+    """{literal: ring px (the outline with the drawn line spliced in), stroke: the drawn line px} -> {outline_px,
+    method}. `{warm: true}` just loads the photo into the model so the first correction is quick."""
+    body = _json_body()
+    td, rec = libmod.find_tool(LIBRARY_DIR, tool_id)
+    if not SEGMENTER.available:
+        return jsonify({"outline_px": body.get("literal"), "method": "drawn"})
+    img = cv2.imread(str(td / "photo.jpg"), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ApiError("This tool has no photo", 404)
+    key = f"library:{tool_id}:{rec.get('created')}"
+    if body.get("warm"):
+        SEGMENTER.set_image(key, img)
+        return jsonify({"ok": True})
+    try:
+        literal = np.asarray(body.get("literal"), dtype=np.float64).reshape(-1, 2)
+        stroke = np.asarray(body.get("stroke"), dtype=np.float64).reshape(-1, 2)
+    except (TypeError, ValueError):
+        raise ApiError("Send literal and stroke as [[x, y], ...]") from None
+    if len(literal) < 3 or len(stroke) < 2 or not (np.isfinite(literal).all() and np.isfinite(stroke).all()):
+        raise ApiError("Send literal (>= 3 points) and stroke (>= 2 points)")
+    ring, method = refine_with_stroke(key, img, literal, stroke)
+    return jsonify({"outline_px": np.round(ring, 1).tolist(), "method": method})
+
+
 @app.get("/api/library/tools/<tool_id>/photo")
 def library_tool_photo(tool_id: str):
     return Response(libmod.tool_file(LIBRARY_DIR, tool_id, "photo"), mimetype="image/jpeg",
@@ -2204,6 +2364,59 @@ def library_tool_photo(tool_id: str):
 def library_tool_thumb(tool_id: str):
     return Response(libmod.tool_file(LIBRARY_DIR, tool_id, "thumb"), mimetype="image/jpeg",
                     headers={"Cache-Control": "no-store"})
+
+
+# ----------------------------------------------------------------------------- the simple flow: toolset -> holder STL
+# Phone: photo -> outline -> name -> POST /api/toolset/tools. Website: GET /api/toolset, arrange, POST /api/holder.
+
+_SMOOTH_CACHE: Dict[Tuple[str, float, float], List[List[float]]] = {}
+
+
+@app.get("/api/toolset")
+def toolset_get():
+    """`?smooth=<mm>` returns each outline smoothed (holder.smooth_outline); what is stored stays as traced."""
+    tools = libmod.list_all_tools(LIBRARY_DIR)
+    try:
+        strength = min(8.0, max(0.0, float(request.args.get("smooth") or 0)))
+    except ValueError:
+        strength = 0.0
+    if strength > 0:
+        for t in tools:
+            key = (t["id"], float(t.get("updated") or 0), strength)
+            if key not in _SMOOTH_CACHE:
+                if len(_SMOOTH_CACHE) > 2000:
+                    _SMOOTH_CACHE.clear()
+                _SMOOTH_CACHE[key] = holdermod.smooth_outline(t["polygon_mm"], strength)
+            t["polygon_mm"] = _SMOOTH_CACHE[key]
+    return jsonify({"toolset": libmod.default_job(LIBRARY_DIR), "tools": tools})
+
+
+@app.post("/api/toolset/tools")
+def toolset_add_tool():
+    job = libmod.default_job(LIBRARY_DIR)
+    tool_json = request.form.get("tool")
+    photo = request.files["photo"].read() if "photo" in request.files else None
+    rec, created = libmod.upload_tool(LIBRARY_DIR, job["id"], tool_json, photo, None)
+    log.info("toolset: %s tool %s (%s)", "added" if created else "replaced", rec["id"], rec["name"])
+    return jsonify(rec), (201 if created else 200)
+
+
+@app.post("/api/holder")
+def holder_stl():
+    """Placed tool outlines -> one printable STL (flat toolboard or Gridfinity bin). `?info=1` returns only the numbers."""
+    body = _json_body()
+    try:
+        stl, info = holdermod.build_holder(body)
+    except holdermod.HolderError as exc:
+        raise ApiError(str(exc))
+    if request.args.get("info"):
+        return jsonify(info)
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(body.get("name") or info["kind"])).strip("_") or "holder"
+    resp = Response(stl, mimetype="model/stl")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{name}.stl"'
+    slim = dict(info, pockets=[{k: v for k, v in p.items() if k != "outline_mm"} for p in info["pockets"]])
+    resp.headers["X-Holder-Info"] = json.dumps(slim)      # outlines are far too long for a header: ?info=1 has them
+    return resp
 
 
 @app.get("/api/sessions/<sid>/image/<stage>")
