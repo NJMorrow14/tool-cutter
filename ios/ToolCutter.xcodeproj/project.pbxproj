@@ -26,7 +26,6 @@
 		A1C5A99F0201AEF3055318A5 /* PendingUploads.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07FFD6891809E713D12DBB80 /* PendingUploads.swift */; };
 		E5DE6375EB4884B802771D11 /* ToolCaptureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A42E96404E47EA3A8098787 /* ToolCaptureModel.swift */; };
 		B325DBF459A3F8539FF130C4 /* OutlineEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32011A517E701B28D4714865 /* OutlineEditorView.swift */; };
-		14049E22CCCBBE1F3FC575CC /* JobPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBDA58F1AAB441A486F343F3 /* JobPickerView.swift */; };
 		C94CAB5E7A0EDE89035FC66D /* ToolCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8152F46D53DD9072D0C35CED /* ToolCaptureView.swift */; };
 		D34C3FB96F143254BB96035F /* SAM2_1SmallImageEncoderFLOAT16.mlpackage in Sources */ = {isa = PBXBuildFile; fileRef = FC8285B310B1C76C762049F4 /* SAM2_1SmallImageEncoderFLOAT16.mlpackage */; };
 		188BA5E9D1F0E4A080185E84 /* SAM2_1SmallPromptEncoderFLOAT16.mlpackage in Sources */ = {isa = PBXBuildFile; fileRef = 60F41DEFD5B166ACF8D7543F /* SAM2_1SmallPromptEncoderFLOAT16.mlpackage */; };
@@ -55,7 +54,6 @@
 		07FFD6891809E713D12DBB80 /* PendingUploads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingUploads.swift; sourceTree = "<group>"; };
 		5A42E96404E47EA3A8098787 /* ToolCaptureModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolCaptureModel.swift; sourceTree = "<group>"; };
 		32011A517E701B28D4714865 /* OutlineEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutlineEditorView.swift; sourceTree = "<group>"; };
-		DBDA58F1AAB441A486F343F3 /* JobPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JobPickerView.swift; sourceTree = "<group>"; };
 		8152F46D53DD9072D0C35CED /* ToolCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolCaptureView.swift; sourceTree = "<group>"; };
 		FC8285B310B1C76C762049F4 /* SAM2_1SmallImageEncoderFLOAT16.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = folder.mlpackage; path = Models/SAM2_1SmallImageEncoderFLOAT16.mlpackage; sourceTree = "<group>"; };
 		60F41DEFD5B166ACF8D7543F /* SAM2_1SmallPromptEncoderFLOAT16.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = folder.mlpackage; path = Models/SAM2_1SmallPromptEncoderFLOAT16.mlpackage; sourceTree = "<group>"; };
@@ -102,7 +100,6 @@
 				07FFD6891809E713D12DBB80 /* PendingUploads.swift */,
 				5A42E96404E47EA3A8098787 /* ToolCaptureModel.swift */,
 				32011A517E701B28D4714865 /* OutlineEditorView.swift */,
-				DBDA58F1AAB441A486F343F3 /* JobPickerView.swift */,
 				8152F46D53DD9072D0C35CED /* ToolCaptureView.swift */,
 				FC8285B310B1C76C762049F4 /* SAM2_1SmallImageEncoderFLOAT16.mlpackage */,
 				60F41DEFD5B166ACF8D7543F /* SAM2_1SmallPromptEncoderFLOAT16.mlpackage */,
@@ -187,7 +184,6 @@
 				A1C5A99F0201AEF3055318A5 /* PendingUploads.swift in Sources */,
 				E5DE6375EB4884B802771D11 /* ToolCaptureModel.swift in Sources */,
 				B325DBF459A3F8539FF130C4 /* OutlineEditorView.swift in Sources */,
-				14049E22CCCBBE1F3FC575CC /* JobPickerView.swift in Sources */,
 				C94CAB5E7A0EDE89035FC66D /* ToolCaptureView.swift in Sources */,
 				D34C3FB96F143254BB96035F /* SAM2_1SmallImageEncoderFLOAT16.mlpackage in Sources */,
 				188BA5E9D1F0E4A080185E84 /* SAM2_1SmallPromptEncoderFLOAT16.mlpackage in Sources */,

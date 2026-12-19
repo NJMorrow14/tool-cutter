@@ -64,3 +64,40 @@ Scale: fit the resting plane to the depth outside the mask; project outline pixe
 onto that plane raised by the typed thickness; express in the plane's basis (mm, y-down) and normalise.
 Models: `ios/ToolCutter/Models/SAM2_1Small{ImageEncoder,PromptEncoder,MaskDecoder}FLOAT16.mlpackage` (gitignored,
 `ios/scripts/fetch_sam2_models.sh` downloads them from huggingface.co/apple/coreml-sam2.1-small, Apache-2.0).
+
+## 2026-12-10: one toolset, no jobs in the UI
+The phone and the website no longer show jobs. `GET /api/toolset` -> `{toolset, tools}` (every tool in the library,
+newest first); `POST /api/toolset/tools` (multipart `tool` + `photo`, as above) saves into the default toolset
+(`library/default.json`, created as "My toolset" or adopted from the fullest existing job). The job routes above still work.
+`POST /api/holder` `{kind: "board" | "gridfinity", items: [{name, polygon_mm (PLACED on the holder, mm, y-down), depth_mm}],
+clearance_mm, width_mm/height_mm | units: [cols, rows], magnets}` -> binary STL, numbers in the `X-Holder-Info` header.
+
+## 2026-12-10: outlines can be fixed on the computer; plain shapes
+
+- **Photo mapping.** The app now uploads `outline_px` (the outline in the uploaded photo's pixels, same points and
+  order as `polygon_mm`). The server fits a homography from the pairs and stores it as `photo_to_mm` on the tool.
+  Tools saved earlier have none: `GET /api/library/tools/<id>/outline` estimates one (mm-per-pixel is known, the
+  position is found by sliding the outline over the photo's edges) and marks it `photo_to_mm_estimated`.
+- **Editing.** `PATCH /api/library/tools/<id>` accepts `outline_px`; it goes through `photo_to_mm`, is re-normalised,
+  and the mapping is shifted by the new origin. `POST .../segment` runs the server's SAM on the photo: `box` (the
+  reliable prompt; a lone click only finds a part of a multi-part tool) and/or `points`.
+- **Site.** "Edit outline" on a tool card opens `OutlineEditor`: drag redraws a stretch, Shift-drag boxes the tool
+  for an automatic outline, click / Alt-click add / remove a part, wheel zooms, Space-drag pans.
+- **Outline smoothing** is a view, not stored: `GET /api/toolset?smooth=<mm>` (`holder.smooth_outline`).
+- **Shapes.** Rectangles and ovals live only in the Studio's saved state (`tf.studio.v1`), not in the library; they
+  are sent to `/api/holder` as ordinary placed polygons.
+- **A drawn line is a hint (website editor).** `POST /api/library/tools/<id>/refine {literal, stroke}`
+  (`app.refine_with_stroke`): point pairs straddling the stroke prompt SAM ("this" just inside, "not this" just
+  outside), its answer replaces the outline only inside a corridor around the stroke (2.2 % of the photo's long
+  side), and only if its edge there runs along the stroke; otherwise the line stays as drawn. Same idea as the
+  phone's `OutlineCorrection`.
+
+## 2026-12-11: a printed pocket was too tight
+
+- `holder.smooth_outline` now ALWAYS contains the traced outline (the blur had rounded corners off inside it):
+  the trace is unioned back in and the seams closed. Smoothing may only add room. Tested.
+- The app refuses the shutter while LiDAR reports the camera under `ToolCaptureModel.minCameraHeightMm` (500 mm);
+  no reading never blocks. The site notes tools photographed closer than that (`MIN_CAMERA_MM` in `Studio.tsx`).
+- **Paper test.** "Print paper test" beside Download STL prints the whole holder at 1:1 (tiled, 100 mm check bar):
+  each pocket exactly as it will be cut, from `POST /api/holder?info=1` → `pockets[].outline_mm` (smoothing and fit
+  clearance included; left out of the `X-Holder-Info` header, which would be too long).

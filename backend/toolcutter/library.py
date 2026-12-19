@@ -132,6 +132,11 @@ def _clean_notes(value: Any) -> str:
 def normalise_polygon(value: Any) -> Tuple[List[List[float]], float, List[float]]:
     """-> (polygon_mm, area_mm2, bbox_mm). >= 3 finite points; buffer(0) repairs self-intersections and the
     largest part is kept; translated so min x = min y = 0; no repeated closing point."""
+    return _normalise(value)[:3]
+
+
+def _normalise(value: Any) -> Tuple[List[List[float]], float, List[float], Tuple[float, float]]:
+    """normalise_polygon + the origin (min x, min y) that was subtracted."""
     if not isinstance(value, (list, tuple)):
         raise LibraryError("polygon_mm must be a list of [x, y] points")
     pts: List[Tuple[float, float]] = []
@@ -173,7 +178,94 @@ def normalise_polygon(value: Any) -> Tuple[List[List[float]], float, List[float]
         raise LibraryError(f"polygon_mm area must be at least {MIN_AREA_MM2:g} mm2")
     w = max(x for x, _ in dedup)
     h = max(y for _, y in dedup)
-    return dedup, round(area, 3), [round(w, 3), round(h, 3)]
+    return dedup, round(area, 3), [round(w, 3), round(h, 3)], (minx, miny)
+
+
+# ----------------------------------------------------------------------------- photo <-> millimetres
+# A photo of a flat surface maps to millimetres on it by a HOMOGRAPHY. The phone sends the outline twice — in photo
+# pixels (`outline_px`) and in mm (`polygon_mm`), same points, same order — and the 3x3 matrix is fitted from the
+# pairs. With it the website can draw the outline on the photo and turn an outline edited there back into mm.
+
+def _points(value: Any, what: str) -> np.ndarray:
+    try:
+        a = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError):
+        raise LibraryError(f"{what} must be a list of [x, y] points") from None
+    if a.ndim != 2 or a.shape[1] != 2 or len(a) < 3 or not np.isfinite(a).all():
+        raise LibraryError(f"{what} must be at least 3 finite [x, y] points")
+    return a
+
+
+def fit_photo_to_mm(outline_px: Any, polygon_mm: Any, origin: Tuple[float, float]) -> Optional[List[List[float]]]:
+    """3x3 homography photo px -> stored (normalised) mm, or None when the two rings do not pair up."""
+    try:
+        px, mm = _points(outline_px, "outline_px"), _points(polygon_mm, "polygon_mm")
+    except LibraryError:
+        return None
+    if len(px) != len(mm) and len(px) + 1 == len(mm):
+        mm = mm[:-1]                                    # the mm ring came with its closing point repeated
+    if len(px) != len(mm) or len(px) < 4:
+        return None
+    H, _ = cv2.findHomography(px, mm - np.asarray(origin), 0)
+    if H is None or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12:
+        return None
+    return (H / H[2, 2]).tolist()
+
+
+def apply_h(H: Any, pts: np.ndarray) -> np.ndarray:
+    return cv2.perspectiveTransform(np.asarray(pts, dtype=np.float64).reshape(-1, 1, 2), np.asarray(H, dtype=np.float64)).reshape(-1, 2)
+
+
+def estimate_photo_to_mm(rec: Dict[str, Any], img: np.ndarray) -> Optional[List[List[float]]]:
+    """For tools saved before the phone sent `outline_px`: the outline's SIZE in pixels is known from the capture's
+    mm-per-pixel, only its position on the photo is not — slide it over the photo's edges and take the best fit.
+    An estimate (it ignores the few degrees of camera tilt); good enough to edit on, and marked as such."""
+    mmpp = float(((rec.get("scale") or {}).get("mm_per_px")) or 0)
+    if not (mmpp > 0):
+        return None
+    h, w = img.shape[:2]
+    # mm_per_px is per pixel of the phone's working image (longest side <= 2048); the stored photo is <= 2000
+    f = 2000.0 / 2048.0 if max(w, h) == 2000 else 1.0
+    px_per_mm = f / mmpp
+    ring = np.asarray(rec["polygon_mm"], dtype=np.float64) * px_per_mm
+    k = max(1.0, max(w, h) / 500.0)                    # search at ~500 px
+    small = cv2.resize(img, (int(round(w / k)), int(round(h / k))), interpolation=cv2.INTER_AREA)
+    gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (0, 0), 1.5).astype(np.float32)
+    grad = cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0), cv2.Sobel(gray, cv2.CV_32F, 0, 1))
+    r = ring / k
+    tw, th = int(math.ceil(r[:, 0].max())) + 3, int(math.ceil(r[:, 1].max())) + 3
+    if tw >= grad.shape[1] or th >= grad.shape[0]:
+        return None
+    templ = np.zeros((th, tw), np.float32)
+    cv2.polylines(templ, [np.int32(np.round(r + 1))], True, 1.0, 2)
+    score = cv2.matchTemplate(grad, templ, cv2.TM_CCORR)
+    _, _, _, (bx, by) = cv2.minMaxLoc(score)
+    tx, ty = (bx - 1) * k, (by - 1) * k
+    s = 1.0 / px_per_mm
+    return [[s, 0.0, -tx * s], [0.0, s, -ty * s], [0.0, 0.0, 1.0]]
+
+
+def tool_outline(root: Path, tool_id: str) -> Dict[str, Any]:
+    """The outline in the photo's pixels, for editing on the website. Fits (and stores) an estimated mapping for a
+    tool that has none."""
+    td, rec = find_tool(root, tool_id)
+    img = _decode((td / "photo.jpg").read_bytes()) if (td / "photo.jpg").is_file() else None
+    if img is None:
+        raise LibraryError("This tool has no photo", 404)
+    H = rec.get("photo_to_mm")
+    if H is None:
+        with job_lock(td.parent.name):
+            td, rec = find_tool(root, tool_id)
+            H = estimate_photo_to_mm(rec, img)
+            if H is None:
+                raise LibraryError("This tool was saved without a scale — retake it to edit its outline on the photo", 409)
+            rec["photo_to_mm"] = H
+            rec["photo_to_mm_estimated"] = True
+            _write_json(td / "tool.json", rec)
+    px = apply_h(np.linalg.inv(np.asarray(H, dtype=np.float64)), np.asarray(rec["polygon_mm"], dtype=np.float64))
+    return {"id": rec["id"], "name": rec["name"], "photo_size": [int(img.shape[1]), int(img.shape[0])],
+            "outline_px": np.round(px, 2).tolist(), "estimated": bool(rec.get("photo_to_mm_estimated")),
+            "photo_url": f"/api/library/tools/{rec['id']}/photo"}
 
 
 def _decode(data: bytes, flags: int = cv2.IMREAD_COLOR) -> Optional[np.ndarray]:
@@ -303,6 +395,36 @@ def delete_job(root: Path, job_id: str) -> None:
         shutil.rmtree(d)
 
 
+# ----------------------------------------------------------------------------- the toolset
+
+DEFAULT_TOOLSET_NAME = "My toolset"
+
+
+def default_job(root: Path) -> Dict[str, Any]:
+    """The toolset new tools go into. One per library, remembered in `default.json`; the first call adopts the job
+    that already holds the most tools (newest on a tie) or makes "My toolset"."""
+    root.mkdir(parents=True, exist_ok=True)
+    with job_lock("default"):
+        ref = _read_json(root / "default.json") or {}
+        jid = ref.get("job_id")
+        if isinstance(jid, str) and ID_RE.fullmatch(jid) and (root / jid / "job.json").is_file():
+            return get_job(root, jid)
+        jobs = list_jobs(root)
+        job = max(jobs, key=lambda j: (j.get("tool_count", 0), j.get("created", 0))) if jobs \
+            else create_job(root, {"name": DEFAULT_TOOLSET_NAME})
+        _write_json(root / "default.json", {"job_id": job["id"]})
+        return job
+
+
+def list_all_tools(root: Path) -> List[Dict[str, Any]]:
+    """Every tool in the library, newest first — the toolset the website shows."""
+    tools: List[Dict[str, Any]] = []
+    for job in list_jobs(root):
+        tools.extend(list_tools(root, job["id"]))
+    tools.sort(key=lambda t: (t.get("created", 0), t.get("id", "")), reverse=True)
+    return tools
+
+
 # ----------------------------------------------------------------------------- tools
 
 def list_tools(root: Path, job_id: str) -> List[Dict[str, Any]]:
@@ -343,7 +465,8 @@ def upload_tool(root: Path, job_id: str, tool_json: Optional[str], photo: Option
         if mask[:8] != b"\x89PNG\r\n\x1a\n":
             raise LibraryError("mask must be a PNG")
 
-    polygon, area, bbox = normalise_polygon(meta.get("polygon_mm"))
+    polygon, area, bbox, origin = _normalise(meta.get("polygon_mm"))
+    photo_to_mm = fit_photo_to_mm(meta["outline_px"], meta.get("polygon_mm"), origin) if meta.get("outline_px") is not None else None
     thickness = _clean_thickness(meta.get("thickness_mm"))
     name = _clean_name(meta.get("name"), required=False)
     notes = _clean_notes(meta.get("notes"))
@@ -390,6 +513,8 @@ def upload_tool(root: Path, job_id: str, tool_json: Optional[str], photo: Option
             "source": SOURCE, "scale": scale, "edited": edited, "notes": notes,
             "created": existing["created"] if existing else now, "updated": now,
         }
+        if photo_to_mm is not None:
+            rec["photo_to_mm"] = photo_to_mm
         td = jd / tool_id
         td.mkdir(exist_ok=True)
         _write_bytes(td / "photo.jpg", photo)
@@ -430,6 +555,19 @@ def update_tool(root: Path, tool_id: str, body: Dict[str, Any]) -> Dict[str, Any
             rec["notes"] = _clean_notes(body.get("notes"))
         if "polygon_mm" in body:
             rec["polygon_mm"], rec["area_mm2"], rec["bbox_mm"] = normalise_polygon(body.get("polygon_mm"))
+            rec.pop("photo_to_mm", None)              # mm typed directly: the photo mapping no longer describes it
+            rec.pop("photo_to_mm_estimated", None)
+        if "outline_px" in body:
+            # an outline redrawn on the photo (website editor): through the photo's mapping into mm, re-normalised,
+            # and the mapping shifted by the same origin so the photo and the outline stay in step
+            H = rec.get("photo_to_mm")
+            if H is None:
+                raise LibraryError("Open the tool's outline first (GET .../outline) so its photo mapping exists", 409)
+            mm = apply_h(H, _points(body.get("outline_px"), "outline_px"))
+            rec["polygon_mm"], rec["area_mm2"], rec["bbox_mm"], (ox, oy) = _normalise(mm.tolist())
+            shift = np.array([[1.0, 0.0, -ox], [0.0, 1.0, -oy], [0.0, 0.0, 1.0]])
+            rec["photo_to_mm"] = (shift @ np.asarray(H, dtype=np.float64)).tolist()
+            rec["edited"] = True
         src_dir, src = _load_job(root, src_job)
         if dst_job != src_job:
             dst_dir, dst = _load_job(root, dst_job)
