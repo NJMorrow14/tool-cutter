@@ -183,8 +183,9 @@ class Segmenter:
             return masks
 
     def predict(self, points: Optional[Sequence[Tuple[float, float]]], labels: Optional[Sequence[int]],
-                box: Optional[Sequence[float]] = None, hq_token_only: bool = False) -> np.ndarray:
-        """Return a boolean mask for one object given point prompts and/or a box."""
+                box: Optional[Sequence[float]] = None, hq_token_only: bool = False, whole: bool = False) -> np.ndarray:
+        """Return a boolean mask for one object given point prompts and/or a box. `whole`: a lone click is ambiguous
+        (the sticker, the grip or the drill?) — ask for all the candidates and take the biggest credible one."""
         if self._predictor is None or self._image_key is None:
             raise RuntimeError("set_image must be called before predict")
         import torch  # type: ignore
@@ -195,8 +196,14 @@ class Segmenter:
         with self._lock:
             with torch.inference_mode():
                 masks, scores, _ = self._predictor.predict(
-                    point_coords=pc, point_labels=pl, box=bx, multimask_output=False,
+                    point_coords=pc, point_labels=pl, box=bx, multimask_output=whole,
                     hq_token_only=hq_token_only)
+        if whole and len(masks) > 1:
+            frame = masks[0].size
+            ok = [i for i in range(len(masks)) if scores[i] >= 0.85 * float(np.max(scores)) and masks[i].sum() < 0.6 * frame]
+            if ok:
+                return masks[max(ok, key=lambda i: masks[i].sum())].astype(bool)
+            return masks[int(np.argmax(scores))].astype(bool)
         return masks[0].astype(bool)
 
 

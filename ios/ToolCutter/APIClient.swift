@@ -258,16 +258,8 @@ struct MultipartBody {
 
 // MARK: - Tool library (docs/tool-library.md)
 
-struct LibraryJob: Decodable, Identifiable, Equatable {
-    var id: String
-    var name: String
-    var created: Double?
-    var tool_count: Int?
-}
-
 struct LibraryToolRecord: Decodable, Identifiable, Equatable {
     var id: String
-    var job_id: String
     var name: String
     var thickness_mm: Double?
     var area_mm2: Double?
@@ -275,30 +267,18 @@ struct LibraryToolRecord: Decodable, Identifiable, Equatable {
     var thumb_url: String?
 }
 
-/// /api/library/... on the Mac: jobs (one per customer / toolboard) and the tools captured into them.
+/// The toolset on the Mac (GET /api/toolset, POST /api/toolset/tools): every tool photographed with this app.
 struct LibraryClient {
     let base: URL
 
-    func listJobs() async throws -> [LibraryJob] {
-        struct R: Decodable { var jobs: [LibraryJob] }
-        return try await send(request(path: "api/library/jobs", method: "GET"), as: R.self).jobs
-    }
-
-    func createJob(name: String) async throws -> LibraryJob {
-        var req = request(path: "api/library/jobs", method: "POST")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["name": name])
-        return try await send(req, as: LibraryJob.self)
-    }
-
-    func listTools(jobId: String) async throws -> [LibraryToolRecord] {
+    func toolset() async throws -> [LibraryToolRecord] {
         struct R: Decodable { var tools: [LibraryToolRecord] }
-        return try await send(request(path: "api/library/jobs/\(jobId)/tools", method: "GET"), as: R.self).tools
+        return try await send(request(path: "api/toolset", method: "GET"), as: R.self).tools
     }
 
     /// POST the tool (JSON as the `tool` form field) and its photo. 201 = new, 200 = replaced the same id (a retry).
-    func uploadTool(jobId: String, toolJSON: Data, photoJPEG: Data) async throws -> LibraryToolRecord {
-        var req = request(path: "api/library/jobs/\(jobId)/tools", method: "POST")
+    func addTool(toolJSON: Data, photoJPEG: Data) async throws -> LibraryToolRecord {
+        var req = request(path: "api/toolset/tools", method: "POST")
         req.timeoutInterval = 60
         var mp = MultipartBody()
         req.setValue(mp.contentType, forHTTPHeaderField: "Content-Type")
@@ -306,6 +286,19 @@ struct LibraryClient {
         mp.file("photo", filename: "photo.jpg", type: "image/jpeg", data: photoJPEG)
         req.httpBody = mp.finished()
         return try await send(req, as: LibraryToolRecord.self)
+    }
+
+    func deleteTool(id: String) async throws {
+        let req = request(path: "api/library/tools/\(id)", method: "DELETE")
+        let resp: URLResponse
+        do { (_, resp) = try await URLSession.shared.data(for: req) }
+        catch { throw APIError.transport("Could not reach the ToolCutter server: \(error.localizedDescription)") }
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) || status == 404 else { throw APIError.server("Server returned HTTP \(status)") }
+    }
+
+    func thumbURL(_ tool: LibraryToolRecord) -> URL? {
+        tool.thumb_url.flatMap { URL(string: $0, relativeTo: base) }
     }
 
     private func request(path: String, method: String) -> URLRequest {

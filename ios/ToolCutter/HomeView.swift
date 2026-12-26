@@ -1,109 +1,119 @@
 import SwiftUI
 
+/// The whole app (Nolan, 2026-12-10: "simplify everything"): your toolset, and one button to add a tool to it.
+/// Holders (toolboard / Gridfinity STL) are made on the website from the same toolset.
 struct HomeView: View {
     @EnvironmentObject var settings: AppSettings
-    @EnvironmentObject var store: SessionStore
+    @EnvironmentObject var uploads: PendingUploads
+    @Environment(\.openURL) private var openURL
+    @State private var tools: [LibraryToolRecord] = []
     @State private var serverOK: Bool?
     @State private var showSettings = false
-    @State private var openSession: String?
-    @State private var openTitle = ""
-    @EnvironmentObject var uploads: PendingUploads
-    @State private var openToolboard: URL?
+    @State private var adding = false
+    @State private var error: String?
+
+    private let orange = Color(red: 0xf2 / 255, green: 0x6a / 255, blue: 0x1b / 255)
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    NavigationLink {
-                        ToolCaptureView()
-                    } label: {
-                        Label("Capture tools", systemImage: "camera.badge.ellipsis").font(.headline)
+                    Button { adding = true } label: {
+                        Label("Add a tool", systemImage: "camera.fill")
+                            .foregroundStyle(.white).font(.title3.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 10)
                     }
-                    NavigationLink {
-                        JobPickerView()
-                    } label: {
-                        LabeledContent("Current job", value: settings.currentJobName ?? "none")
-                    }
-                    if uploads.pendingCount > 0 {
-                        Label(uploads.isUploading ? "Uploading \(uploads.pendingCount) tool\(uploads.pendingCount == 1 ? "" : "s")…"
-                              : "\(uploads.pendingCount) tool\(uploads.pendingCount == 1 ? "" : "s") waiting to upload" + (uploads.lastError.map { " — \($0)" } ?? ""),
-                              systemImage: "icloud.and.arrow.up")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    if let id = settings.currentJobId, !id.hasPrefix("local-") {
-                        Button { openToolboard = settings.toolboardURL(jobId: id) } label: {
-                            Label("Open toolboard", systemImage: "square.grid.3x3")
-                        }
-                    }
+                    .buttonStyle(.borderedProminent).tint(orange)
+                    .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
                 } footer: {
-                    Text("Photograph tools one at a time on a plain surface: each is outlined automatically, you retrace any wrong part with a finger, type its thickness, and it goes into the job's tool library on the website.")
+                    Text("Lay one tool on a plain surface and take a photo from straight above. It is outlined for you — trace over any wrong part with your finger — then name it.")
                 }
 
                 Section {
-                    NavigationLink {
-                        CaptureView()
-                    } label: {
-                        Label("Scan a drawer", systemImage: "camera.viewfinder").font(.headline)
+                    if serverOK == false {
+                        Label("Can’t reach your Mac at \(settings.serverHost). Tools you add are kept on the phone and sent when it is back.", systemImage: "wifi.exclamationmark")
+                            .font(.footnote).foregroundStyle(.orange)
                     }
-                    Link(destination: settings.markerSheetURL) {
-                        Label("Print the corner marker sheet (\(settings.markerSizeMm.formatted()) mm)", systemImage: "printer")
+                    if uploads.pendingCount > 0 {
+                        Label(uploads.isUploading ? "Sending \(uploads.pendingCount)…" : "\(uploads.pendingCount) waiting to send",
+                              systemImage: "icloud.and.arrow.up")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
-                } footer: {
-                    Text("Put the four printed markers in the drawer corners and lay the tools out. Lift the phone until it sees 3+ markers and press Start: it takes an overview photo, then you turn it screen-down and glide the drawer 20–50 cm up while it ticks. Outlines, heights and the drawer size come out to scale; review, arrange and export on the next screen.")
-                }
-
-                Section("Drawers") {
-                    if store.drawers.isEmpty {
-                        Text("No drawers captured yet").foregroundStyle(.secondary)
+                    if tools.isEmpty && serverOK == true {
+                        Text("No tools yet.").foregroundStyle(.secondary)
                     }
-                    ForEach(store.drawers) { d in
-                        Button {
-                            openTitle = d.name
-                            openSession = d.id
-                        } label: {
+                    ForEach(tools) { tool in
+                        HStack(spacing: 12) {
+                            AsyncImage(url: LibraryClient(base: settings.apiBase).thumbURL(tool)) { img in
+                                img.resizable().scaledToFill()
+                            } placeholder: { Color(white: 0.9) }
+                            .frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 8))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(d.name).font(.headline).foregroundStyle(.primary)
-                                Text(subtitle(d)).font(.caption).foregroundStyle(.secondary)
+                                Text(tool.name).font(.headline)
+                                Text(subtitle(tool)).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                     }
-                    .onDelete { idx in idx.map { store.drawers[$0] }.forEach(store.remove) }
+                    .onDelete(perform: delete)
+                } header: {
+                    Text(tools.isEmpty ? "Your toolset" : "Your toolset · \(tools.count)")
                 }
 
-                Section("Server") {
-                    HStack {
-                        Circle().fill(serverOK == nil ? .gray : (serverOK! ? .green : .red)).frame(width: 10, height: 10)
-                        Text(settings.apiBase.absoluteString).font(.footnote.monospaced())
-                        Spacer()
-                        Button("Settings") { showSettings = true }
+                if !tools.isEmpty {
+                    Section {
+                        Button { openURL(settings.webBase) } label: {
+                            Label("Make a holder", systemImage: "square.grid.3x3.fill")
+                        }
+                    } footer: {
+                        Text("Opens the website (\(settings.webBase.absoluteString)) — best on your computer. Pick tools, choose Toolboard or Gridfinity, download the STL.")
                     }
                 }
             }
             .navigationTitle("ToolCutter")
-            .task { await checkServer(); uploads.flush(settings: settings) }
-            .refreshable { await checkServer() }
-            .sheet(isPresented: $showSettings) { SettingsView().environmentObject(settings) }
-            .navigationDestination(item: $openToolboard) { url in
-                ReviewWebView(url: url, title: settings.currentJobName ?? "Toolboard")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showSettings = true } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings")
+                }
             }
-            .navigationDestination(item: $openSession) { sid in
-                ReviewWebView(url: settings.reviewURL(sessionId: sid), title: openTitle)
-            }
+            .navigationDestination(isPresented: $adding) { ToolCaptureView() }
+            .sheet(isPresented: $showSettings, onDismiss: { Task { await refresh() } }) { SettingsView().environmentObject(settings) }
+            .alert("Couldn’t delete", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(error ?? "") }
+            .task { await refresh() }
+            .refreshable { await refresh() }
+            .onChange(of: adding) { _, now in if !now { Task { await refresh() } } }
+            .onChange(of: uploads.uploadedCount) { _, _ in Task { await refresh() } }
         }
     }
 
-    private func subtitle(_ d: DrawerRecord) -> String {
-        var parts: [String] = [d.capturedAt.formatted(date: .abbreviated, time: .shortened)]
-        if let w = d.widthMm, let h = d.heightMm { parts.append(String(format: "%.0f × %.0f mm", w, h)) }
-        parts.append(d.sensor == "truedepth" ? "TrueDepth" : d.hadDepth ? "LiDAR" : "no depth")
-        parts.append("\(d.markers) frames")
+    private func subtitle(_ t: LibraryToolRecord) -> String {
+        var parts: [String] = []
+        if let b = t.bbox_mm, b.count == 2 { parts.append(String(format: "%.0f × %.0f mm", b[0], b[1])) }
+        if let th = t.thickness_mm { parts.append(String(format: "%.0f mm thick", th)) }
         return parts.joined(separator: " · ")
     }
 
-    private func checkServer() async {
-        serverOK = (try? await APIClient(base: settings.apiBase).health()) ?? false
+    private func refresh() async {
+        uploads.flush(settings: settings)
+        do {
+            tools = try await LibraryClient(base: settings.apiBase).toolset()
+            serverOK = true
+        } catch {
+            serverOK = false
+        }
     }
 
+    private func delete(_ offsets: IndexSet) {
+        let doomed = offsets.map { tools[$0] }
+        tools.remove(atOffsets: offsets)
+        Task {
+            for t in doomed {
+                do { try await LibraryClient(base: settings.apiBase).deleteTool(id: t.id) }
+                catch { self.error = error.localizedDescription }
+            }
+            await refresh()
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -112,30 +122,14 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("ToolCutter server (your Mac)") {
+                Section {
                     TextField("Host or IP", text: $settings.serverHost).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Stepper("API port \(settings.apiPort)", value: $settings.apiPort, in: 1...65535)
                     Stepper("Web port \(settings.webPort)", value: $settings.webPort, in: 1...65535)
-                }
-                Section {
-                    HStack {
-                        Text("Marker size")
-                        Spacer()
-                        TextField("mm", value: $settings.markerSizeMm, format: .number)
-                            .keyboardType(.decimalPad).multilineTextAlignment(.trailing).frame(width: 80)
-                        Text("mm")
-                    }
-                    HStack {
-                        Text("Inset from drawer corner")
-                        Spacer()
-                        TextField("mm", value: $settings.markerInsetMm, format: .number)
-                            .keyboardType(.decimalPad).multilineTextAlignment(.trailing).frame(width: 80)
-                        Text("mm")
-                    }
                 } header: {
-                    Text("Markers")
+                    Text("Your Mac")
                 } footer: {
-                    Text("Marker size is the black square's edge as printed. Inset is how far the marker's outer corner sits from the true drawer corner (0 if you push it into the corner).")
+                    Text("The computer running the ToolCutter server. The phone and the Mac must be on the same Wi-Fi.")
                 }
             }
             .navigationTitle("Settings")
