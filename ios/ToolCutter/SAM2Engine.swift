@@ -90,14 +90,14 @@ public final class SAM2Engine: @unchecked Sendable {
 
     /// Prompt encoder + mask decoder; the best-scoring of the 3 masks, its 256 x 256 logits upsampled (bilinear) to the
     /// ORIGINAL image size and thresholded at 0.
-    public func predictMask(prompts: [Prompt]) throws -> BitMask {
-        let (logits, side) = try predictLogits(prompts: prompts)
+    public func predictMask(prompts: [Prompt], preferWhole: Bool = false) throws -> BitMask {
+        let (logits, side) = try predictLogits(prompts: prompts, preferWhole: preferWhole)
         lock.lock(); let (W, H) = originalSize; lock.unlock()
         return Self.upsampleThreshold(logits, side: side, width: W, height: H, threshold: 0)
     }
 
     /// The raw best 256 x 256 logits (row-major, row 0 = top of the image), for callers with their own threshold.
-    public func predictLogits(prompts: [Prompt]) throws -> (logits: [Float], side: Int) {
+    public func predictLogits(prompts: [Prompt], preferWhole: Bool = false) throws -> (logits: [Float], side: Int) {
         lock.lock()
         let emb = embedding, size = originalSize
         lock.unlock()
@@ -142,7 +142,29 @@ public final class SAM2Engine: @unchecked Sendable {
         let all = (0..<nm).map { scores[$0].floatValue }
         lock.lock(); _lastScores = all; lock.unlock()
         let h = masks.shape[2].intValue, w = masks.shape[3].intValue
+        if preferWhole, prompts.count == 1, let p = prompts.first, p.label == 1 {
+            // A single point often finds a label or grip. Among similarly rated
+            // alternatives containing that point, prefer a plausible whole tool.
+            let x = min(w - 1, max(0, Int(p.x * Double(w) / Double(size.width))))
+            let y = min(h - 1, max(0, Int(p.y * Double(h) / Double(size.height))))
+            let options = (0..<nm).map { Self.slice(masks, index: $0, height: h, width: w) }
+            if let i = Self.wholeCandidate(options, scores: all, seed: y * w + x) { return (options[i], w) }
+        }
         return (Self.slice(masks, index: best, height: h, width: w), w)
+    }
+
+    static func wholeCandidate(_ candidates: [[Float]], scores: [Float], seed: Int) -> Int? {
+        guard let top = scores.max() else { return nil }
+        var best: Int?, bestArea = 0
+        for (i, logits) in candidates.enumerated() {
+            guard scores.indices.contains(i), scores[i] >= top * 0.85,
+                  logits.indices.contains(seed), logits[seed] > 0 else { continue }
+            let area = logits.reduce(0) { $0 + ($1 > 0 ? 1 : 0) }
+            guard area > bestArea, area * 10 < logits.count * 6 else { continue }
+            bestArea = area
+            best = i
+        }
+        return best
     }
 
     /// Scores of the 3 candidate masks from the last prediction (diagnostics).

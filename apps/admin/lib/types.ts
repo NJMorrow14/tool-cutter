@@ -122,6 +122,7 @@ export interface LibraryJob {
 
 /** ToolRecord: one tool photographed and outlined on the phone. polygon_mm is mm, y-down, normalised to min x = min y = 0. */
 export interface LibraryTool {
+  tool_size_mm?: [number, number];
   id: string;
   job_id: string;
   name: string;

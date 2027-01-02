@@ -21,6 +21,19 @@ ToolFoam Pro — on-site industrial tool organization (custom-cut foam drawer in
 - Deploy: **not deployed** — `DEPLOYMENT.md`, `compose.prod.yml`, `deploy.sh` are prepared for the on-prem
   pattern (prod-apps 8086/8087/8088, Cloudflare tunnel + Access). Never suggest Vercel/Netlify/Pages.
 
+- **THE SIMPLE FLOW IS THE PRODUCT (2026-12-10, Nolan: "simplify everything. Make it easy to follow").**
+  Phone: `HomeView` = the toolset + one "Add a tool" button -> `ToolCaptureView` (overhead photo -> automatic outline ->
+  one-finger retrace -> name; thickness prefilled from LiDAR by `ToolCaptureModel.measureThickness`) ->
+  `POST /api/toolset/tools`. No jobs on the phone or the site: `GET /api/toolset` returns EVERY library tool and
+  `library.default_job` (remembered in `library/default.json`) is where new ones go; the `/api/library/...` routes remain.
+  Site: admin `/` is `components/Studio.tsx` (toolset cards | holder canvas + live 3D preview | Download STL), geometry in
+  `lib/holder.ts`, API in `lib/toolset.ts`. Holder = "Toolboard" (flat plate) or "Gridfinity bin"; `POST /api/holder`
+  -> `toolcutter/holder.py` (manifold3d). The CLIENT sends outlines already placed in holder mm (y-down), so there is no
+  transform convention shared with the server. Pocket depth defaults to half the thickness (5-25 mm, 10 if unknown) in
+  BOTH `holder.default_depth` and `lib/holder.ts defaultDepth`. Tests: `backend/tests/test_holder.py`.
+  The drawer-scan studio (everything below about scans, markers, relief, agent) is LEGACY: it lives at admin `/scan`,
+  is not linked from the phone, and its iOS files (CaptureView, FaceDepthController, SweepRecorder, LiveMap) are still
+  compiled only because ToolCaptureView borrows `ARPreview`, `LevelGauge` and `CaptureController` from them.
 - Run: `docker compose -f compose.dev.yml up -d` (Postgres 16 on :5432, toolfoam/toolfoam — needs Docker Desktop running);
   `cd backend && ../.venv/bin/python app.py --host 0.0.0.0 --preload` (8000); `npm run dev:admin` (3000); `npm run dev:web` (3001).
   Env in `apps/*/.env.local` (see `.env.example`); first time `npm run migrate && npm run seed` with that DATABASE_URL.

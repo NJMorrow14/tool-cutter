@@ -8,10 +8,6 @@ final class AppSettings: ObservableObject {
     @Published var webPort: Int { didSet { UserDefaults.standard.set(webPort, forKey: "webPort") } }
     @Published var markerSizeMm: Double { didSet { UserDefaults.standard.set(markerSizeMm, forKey: "markerSizeMm") } }
     @Published var markerInsetMm: Double { didSet { UserDefaults.standard.set(markerInsetMm, forKey: "markerInsetMm") } }
-    /// The tool-library job (customer / toolboard) that "Capture tools" saves into. An id starting "local-" was made
-    /// offline and is created on the server by PendingUploads on the next flush.
-    @Published var currentJobId: String? { didSet { UserDefaults.standard.set(currentJobId, forKey: "currentJobId") } }
-    @Published var currentJobName: String? { didSet { UserDefaults.standard.set(currentJobName, forKey: "currentJobName") } }
 
     init() {
         let d = UserDefaults.standard
@@ -25,21 +21,12 @@ final class AppSettings: ObservableObject {
         d.set(true, forKey: "markerSize25Migrated")
         markerSizeMm = stored
         markerInsetMm = d.object(forKey: "markerInsetMm") as? Double ?? 0
-        currentJobId = d.string(forKey: "currentJobId")
-        currentJobName = d.string(forKey: "currentJobName")
     }
 
     var apiBase: URL { URL(string: "http://\(serverHost):\(apiPort)")! }
     var webBase: URL { URL(string: "http://\(serverHost):\(webPort)")! }
     func reviewURL(sessionId: String) -> URL {
-        URL(string: "http://\(serverHost):\(webPort)/?session=\(sessionId)")!
-    }
-    /// The admin's Design insert opened on a tool-library job (docs/tool-library.md, "Website").
-    func toolboardURL(jobId: String) -> URL {
-        var c = URLComponents(url: webBase, resolvingAgainstBaseURL: false)!
-        c.path = "/"
-        c.queryItems = [URLQueryItem(name: "job", value: jobId)]
-        return c.url!
+        URL(string: "http://\(serverHost):\(webPort)/scan?session=\(sessionId)")!
     }
     var markerSheetURL: URL {
         URL(string: "http://\(serverHost):\(apiPort)/api/marker_sheet.svg?marker_mm=\(String(format: "%g", markerSizeMm))")!   // %g, not Int: 12.5 must not print as 12

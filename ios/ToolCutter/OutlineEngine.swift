@@ -51,7 +51,9 @@ public struct CameraIntrinsics: Equatable, Sendable {
     /// The same camera at another resolution (e.g. colour intrinsics -> the depth map's size).
     public func scaled(toWidth w: Int, height h: Int) -> CameraIntrinsics {
         let sx = Double(w) / Double(width), sy = Double(h) / Double(height)
-        return CameraIntrinsics(fx: fx * sx, fy: fy * sy, cx: cx * sx, cy: cy * sy, width: w, height: h)
+        // Resize about pixel edges. Intrinsics use integer pixel centres.
+        return CameraIntrinsics(fx: fx * sx, fy: fy * sy, cx: (cx + 0.5) * sx - 0.5,
+                                cy: (cy + 0.5) * sy - 0.5, width: w, height: h)
     }
 }
 
@@ -84,8 +86,23 @@ public enum OutlineEngine {
     /// Outer contour (holes filled) of the largest 8-connected component, in pixel coordinates (see the file header
     /// for the convention and orientation). nil when no component has at least `minArea` pixels.
     public static func largestComponentPolygon(mask: BitMask, minArea: Int) -> [CGPoint]? {
+        componentPolygon(mask: mask, minArea: minArea, containing: nil)
+    }
+
+    /// A point prompt names a specific component, even when a much larger object is also in the mask.
+    /// A miss must not silently select that other object.
+    static func componentPolygon(mask: BitMask, minArea: Int, containing point: CGPoint?) -> [CGPoint]? {
         let W = mask.width, H = mask.height
         guard W > 0, H > 0 else { return nil }
+        let starts: Range<Int>
+        if let point {
+            guard point.x >= 0, point.x < CGFloat(W), point.y >= 0, point.y < CGFloat(H) else { return nil }
+            let seed = Int(point.y) * W + Int(point.x)
+            guard mask.data[seed] != 0 else { return nil }
+            starts = seed..<(seed + 1)
+        } else {
+            starts = 0..<(W * H)
+        }
         var labels = [Int32](repeating: 0, count: W * H)
         var bestLabel: Int32 = 0, bestCount = 0, bestStart = -1
         var next: Int32 = 0
@@ -93,7 +110,7 @@ public enum OutlineEngine {
         stack.reserveCapacity(4096)
         mask.data.withUnsafeBufferPointer { m in
             labels.withUnsafeMutableBufferPointer { lab in
-                for start in 0..<(W * H) where m[start] != 0 && lab[start] == 0 {
+                for start in starts where m[start] != 0 && lab[start] == 0 {
                     next += 1
                     lab[start] = next
                     stack.append(start)
@@ -580,6 +597,45 @@ public enum OutlineEngine {
 
     /// Shoelace area, always positive.
     public static func area(_ ring: [CGPoint]) -> Double { abs(signedArea(ring)) }
+
+    /// Long and short sides of the minimum-area enclosing rectangle. Only the
+    /// hull needs testing. Do not rotate the stored ring (photo correspondence).
+    public static func toolSize(_ ring: [CGPoint]) -> CGSize {
+        guard ring.count >= 3 else { return .zero }
+        let sorted = ring.sorted { a, b in a.x == b.x ? a.y < b.y : a.x < b.x }
+        func chain(_ points: [CGPoint]) -> [CGPoint] {
+            var out = [CGPoint]()
+            for p in points {
+                while out.count >= 2 {
+                    let a = out[out.count - 2], b = out[out.count - 1]
+                    if (b.x - a.x) * (p.y - a.y) > (b.y - a.y) * (p.x - a.x) { break }
+                    out.removeLast()
+                }
+                out.append(p)
+            }
+            return Array(out.dropLast())
+        }
+        let hull = chain(sorted) + chain(sorted.reversed())
+        var best = CGFloat.infinity, size = CGSize.zero
+        for i in hull.indices {
+            let a = hull[i], b = hull[(i + 1) % hull.count]
+            let d = hypot(b.x - a.x, b.y - a.y)
+            guard d > 0 else { continue }
+            let c = (b.x - a.x) / d, s = (b.y - a.y) / d
+            var u0 = CGFloat.infinity, v0 = u0, u1 = -u0, v1 = -v0
+            for p in hull {
+                let u = p.x * c + p.y * s, v = p.y * c - p.x * s
+                u0 = min(u0, u); u1 = max(u1, u)
+                v0 = min(v0, v); v1 = max(v1, v)
+            }
+            let w = u1 - u0, h = v1 - v0
+            if w * h < best {
+                best = w * h
+                size = CGSize(width: max(w, h), height: min(w, h))
+            }
+        }
+        return size
+    }
 
     public static func boundingBox(_ ring: [CGPoint]) -> CGRect {
         guard let f = ring.first else { return .null }

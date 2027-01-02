@@ -234,5 +234,18 @@ do {
     check(back.data == m.data && tTrace < 3000, "12 MP ellipse: trace \(f(tTrace, 0)) ms (\(ring.count) pts), rasterize \(f(tRaster, 0)) ms, round trip exact")
 }
 
+do {
+    let k = CameraIntrinsics(fx: 2000, fy: 2000, cx: 2015.5, cy: 1511.5, width: 4032, height: 3024)
+    let depth = k.scaled(toWidth: 256, height: 192)
+    check(abs(depth.cx - 127.5) < 1e-9 && abs(depth.cy - 95.5) < 1e-9, "optical centre survives depth downsampling")
+    for degrees in [0.0, 23, 45, 89, 137] {
+        let a = degrees * .pi / 180
+        let box = [CGPoint.zero, CGPoint(x: 200, y: 0), CGPoint(x: 200, y: 40), CGPoint(x: 0, y: 40)]
+        let ring = box.map { p in CGPoint(x: 120 + p.x * cos(a) - p.y * sin(a), y: 20 + p.y * cos(a) + p.x * sin(a)) }
+        let size = OutlineEngine.toolSize(ring + [ring[0], .init(x: (ring[0].x + ring[2].x)/2, y: (ring[0].y + ring[2].y)/2)])
+        check(abs(size.width - 200) < 1e-6 && abs(size.height - 40) < 1e-6, "200 x 40 length calibration at \(degrees) degrees")
+    }
+}
+
 print(failures == 0 ? "ALL OUTLINE ENGINE CHECKS PASSED" : "\(failures) CHECK(S) FAILED")
 exit(failures == 0 ? 0 : 1)

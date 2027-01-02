@@ -7,10 +7,10 @@ import Combine
 import simd
 
 /// One tool at a time (docs/tool-library.md, "Phone"): shutter -> automatic outline -> finger corrections ->
-/// name + thickness -> save into the current job -> next tool.
+/// name -> saved into the toolset -> next tool. The thickness is measured by LiDAR and can be corrected.
 ///
 /// Degrade, don't block: no LiDAR -> type the longest side; no SAM -> corrections are geometric (+ edge snap);
-/// no Vision result -> SAM box prompt, then "tap the tool", then "draw around it"; no network -> queued on disk.
+/// no Vision result -> SAM centre point, then "tap the tool", then "draw around it"; no network -> queued on disk.
 @MainActor
 final class ToolCaptureModel: ObservableObject {
     enum Phase: Equatable { case aiming, processing, editing, details, saving }
@@ -32,19 +32,43 @@ final class ToolCaptureModel: ObservableObject {
     @Published private(set) var encodedForCurrentPhoto = false
     @Published private(set) var samStatus = "loading"          // loading | ready | unavailable
     @Published private(set) var canUndo = false
-    @Published var toolsInJob = 0
+    /// Tools in the toolset (the server's count plus what is still queued on the phone).
+    @Published var toolCount = 0
+
+    /// The camera must be at least this far above the surface. Closer, a tool that stands up off the table looks
+    /// bigger than it is (its top is nearer the lens than the table the scale is measured on) and the pocket comes
+    /// out the wrong size. Enforced only when LiDAR is actually reporting a height — no reading never blocks.
+    static let minCameraHeightMm: Double = 500
+    /// How far the tool stands above the surface, from the LiDAR depth (nil = not measurable); prefills "Thickness".
+    @Published private(set) var measuredThicknessMm: Double?
     @Published private(set) var lastMethod: OutlineCorrection.Method?
 
-    private(set) var visionMask: BitMask?
+    /// Keep the original instance map so a different object can be picked without running Vision again.
+    private struct Foreground {
+        let observation: VNInstanceMaskObservation
+        let handler: VNImageRequestHandler
+    }
+    private var foreground: Foreground?
+    @Published private(set) var subjectID: UUID?
     private var automaticOutline: OutlineState?
     /// Rings before each edit (an empty ring = "no outline"); masks are re-rasterised on undo to keep memory small.
-    private var undoStack: [[CGPoint]] = []
+    private struct Edit {
+        var ring: [CGPoint]
+        var prompts: [SAM2Engine.Prompt]
+        var subjectID: UUID?
+    }
+    private var undoStack: [Edit] = []
+    private var redoStack: [Edit] = []
+    private var prompts: [SAM2Engine.Prompt] = []
+    @Published private(set) var canRedo = false
+    @Published private(set) var measuring = false
+    @Published private(set) var saveError: String?
+    private(set) var savingDetails = false
+    private var measurementID = 0
     private let maxUndo = 20
     private var gradient: [Float]?
     private var photoToken = 0
     private var encodeTask: Task<Bool, Never>?
-    private var tapPoints: [CGPoint] = []
-    private var outlineFromTaps = false
     private var capturedAt = Date()
     private var engine: SAM2Engine?
 
@@ -59,7 +83,7 @@ final class ToolCaptureModel: ObservableObject {
         }
     }
 
-    var edited: Bool { !undoStack.isEmpty }
+    var edited: Bool { outline?.ring != automaticOutline?.ring }
     var imageSize: CGSize { workImage.map { CGSize(width: $0.width, height: $0.height) } ?? .zero }
     private var minAreaPx: Int { max(400, Int(imageSize.width * imageSize.height) / 500) }
 
@@ -120,49 +144,51 @@ final class ToolCaptureModel: ObservableObject {
             if let self, self.photoToken == token { self.gradient = g }
         }
 
-        // 1. Vision foreground instance mask
-        let vmask = await Self.offMain { Self.foregroundMask(img) }
-        guard token == photoToken else { return }
-        visionMask = vmask
-        var first = vmask.flatMap { OutlineCorrection.initialOutline(mask: $0, minAreaPx: minAreaPx) }
-        // 2. SAM with a box over the central 70 % + a centre point (waits for the encode: only on this fallback)
-        if first == nil, let engine, await encodeTask?.value == true, token == photoToken {
-            let w = Double(img.width), h = Double(img.height)
-            let prompts = [SAM2Engine.Prompt(x: 0.15 * w, y: 0.15 * h, label: 2), SAM2Engine.Prompt(x: 0.85 * w, y: 0.85 * h, label: 3),
-                           SAM2Engine.Prompt(x: 0.5 * w, y: 0.5 * h, label: 1)]
-            let minA = minAreaPx
-            first = await Self.onSAMQueue {
-                (try? engine.predictMask(prompts: prompts)).flatMap { OutlineCorrection.initialOutline(mask: $0, minAreaPx: minA) }
-            }
+        // Use the exact centre of the upright image, matching the fixed preview target.
+        // A neighbouring object should never win just because it covers more pixels.
+        let minArea = minAreaPx
+        let target = CGPoint(x: Double(img.width) / 2, y: Double(img.height) / 2)
+        let (instances, detected) = await Self.offMain {
+            let instances = Self.foregroundInstances(img)
+            let detected = instances.flatMap { Self.visionOutline(img, instances: $0, at: target, minArea: minArea) }
+            return (instances, detected)
         }
         guard token == photoToken else { return }
+        foreground = instances
+        var first = detected
+        if first == nil {
+            first = await samOutline(at: target, token: token)
+            guard token == photoToken else { return }
+        }
+        // A wrench or a pair of open pliers can have bare table in its centre.
+        // Only look nearby if neither model could outline the exact target.
+        if first == nil, let instances {
+            first = await Self.offMain {
+                Self.visionOutline(img, instances: instances, at: nil, minArea: minArea)
+            }
+            guard token == photoToken else { return }
+        }
         automaticOutline = first
         outline = first
         findingOutline = false
-        if first == nil {
-            hint = engine != nil ? "Couldn't find the tool — tap it (tap again to add a part it missed)."
-                                 : "Couldn't find the tool — draw around it with one finger."
-        } else {
-            hint = "Retrace any wrong part with one finger. Two fingers zoom."
-        }
-        // 3. scale: the resting plane from the LiDAR depth, the tool excluded
-        let mask = first?.mask
-        let fitted = await Self.offMain { Self.fitScalePlane(s, workK: K, toolMask: mask) }
-        guard token == photoToken else { return }
-        setScale(fitted, still: s)
+        hint = nil
+        measureOutline()
     }
 
     private func clearPhoto() {
-        still = nil; workImage = nil; workIntrinsics = nil; outline = nil; automaticOutline = nil; visionMask = nil
-        undoStack = []; canUndo = false; gradient = nil; tapPoints = []; outlineFromTaps = false
+        still = nil; workImage = nil; workIntrinsics = nil; outline = nil; automaticOutline = nil; foreground = nil
+        subjectID = nil
+        undoStack = []; redoStack = []; canUndo = false; canRedo = false; gradient = nil; prompts = []
+        measurementID += 1; measuring = false; saveError = nil; hint = nil
         plane = nil; hasLidarScale = false; scaleStatus = ""; encodedForCurrentPhoto = false; lastMethod = nil
+        measuredThicknessMm = nil
         busy = false; findingOutline = false
         encodeTask = nil
     }
 
     private func startEncode(_ img: CGImage, token: Int) {
         encodeTask = Task { [weak self] in
-            guard let engine = await Self.sharedSAM().value else { return false }
+            guard let engine = await Self.sharedSAM().value, self?.photoToken == token else { return false }
             let ok = await Self.onSAMQueue { (try? engine.encode(img)) != nil }
             guard let self, self.photoToken == token else { return false }
             if ok { self.encodedForCurrentPhoto = true }
@@ -173,24 +199,28 @@ final class ToolCaptureModel: ObservableObject {
     // MARK: - Corrections
 
     /// One finger stroke, in work-image pixels. Never waits for SAM: it is used only once the photo is encoded.
-    func applyStroke(_ stroke: [CGPoint]) {
+    func applyStroke(_ stroke: [CGPoint], snap: Bool) {
         guard phase == .editing, !busy, !findingOutline, stroke.count >= 2 else { return }
         let (w, h) = (Int(imageSize.width), Int(imageSize.height))
         guard let state = outline else {
             // nothing to correct: a loop drawn around the tool IS the outline
-            if let s = OutlineCorrection.outlineFromLoop(stroke, imageWidth: w, imageHeight: h, minAreaPx: minAreaPx) {
-                push([]); outline = s; outlineFromTaps = false
-                hint = "Retrace any wrong part with one finger. Two fingers zoom."
-                refitScaleIfNeeded()
-            } else {
-                hint = "Draw all the way around the tool."
+            let token = photoToken, area = minAreaPx
+            busy = true
+            Task {
+                let loop = await Self.offMain {
+                    OutlineCorrection.outlineFromLoop(stroke, imageWidth: w, imageHeight: h, minAreaPx: area)
+                }
+                guard token == photoToken else { return }
+                busy = false
+                if let loop { commit(loop) }
+                else { hint = "Draw a closed loop around the whole tool." }
             }
             return
         }
         busy = true
         let token = photoToken
-        let grad = gradient
-        let samEngine = encodedForCurrentPhoto ? engine : nil
+        let grad = snap ? gradient : nil
+        let samEngine = snap && encodedForCurrentPhoto ? engine : nil
         Task { [weak self] in
             let work: () -> (state: OutlineState, method: OutlineCorrection.Method) = {
                 let sam: (([SAM2Engine.Prompt]) throws -> BitMask)? = samEngine.map { e in { try e.predictMask(prompts: $0) } }
@@ -199,86 +229,173 @@ final class ToolCaptureModel: ObservableObject {
             }
             let res = samEngine != nil ? await Self.onSAMQueue(work) : await Self.offMain(work)
             guard let self, self.photoToken == token else { return }
-            self.push(state.ring)
-            self.outline = res.state
-            self.lastMethod = res.method
             self.busy = false
+            guard res.state.ring != state.ring else {
+                self.hint = "Start and end your stroke on the orange outline."
+                return
+            }
+            self.commit(res.state)
+            self.lastMethod = res.method
         }
     }
 
-    /// A tap: prompts SAM with a foreground point. With no outline (or one made by taps) every tap adds a point — a
-    /// single tap on a small object can pick only a part, so a second tap is cheap. A tap OUTSIDE an automatic
-    /// outline means "this one": the taps start over there. A tap inside an automatic outline does nothing.
-    func tap(at p: CGPoint) {
-        guard phase == .editing, !busy, !findingOutline else { return }
-        if let o = outline, !outlineFromTaps {
-            let x = Int(p.x), y = Int(p.y)
-            if x >= 0, y >= 0, x < o.mask.width, y < o.mask.height, o.mask[x, y] != 0 { return }
-            tapPoints = []
+    private func samOutline(at p: CGPoint, token: Int) async -> OutlineState? {
+        guard await encodeTask?.value == true, token == photoToken, let engine, let img = workImage else { return nil }
+        let minA = minAreaPx
+        return await Self.onSAMQueue {
+            OutlineCorrection.pick(at: p, width: img.width, height: img.height, minArea: minA) { prompts in
+                try engine.predictMask(prompts: prompts, preferWhole: true)
+            }
         }
-        guard let engine else { hint = "Draw around the tool with one finger."; return }
-        tapPoints.append(p)
-        if tapPoints.count > SAM2Engine.maxPrompts { tapPoints.removeFirst() }
+    }
+
+    /// A new subject never inherits anchors or exclusions from the previous one.
+    /// Keep the existing edit intact until a mask actually contains the tapped pixel.
+    func pickTool(at p: CGPoint) {
+        guard phase == .editing, !busy, !findingOutline, let img = workImage,
+              p.x >= 0, p.y >= 0, p.x < CGFloat(img.width), p.y < CGFloat(img.height) else { return }
+        let token = photoToken, minA = minAreaPx, instances = foreground
+        let old = outline
         busy = true
-        hint = encodedForCurrentPhoto ? nil : "Preparing the photo…"
-        let token = photoToken
-        let pts = tapPoints, minA = minAreaPx
-        let previous = outline
-        Task { [weak self] in
-            guard let self else { return }
-            guard await self.encodeTask?.value == true, self.photoToken == token else {
-                if self.photoToken == token { self.busy = false; self.hint = "Draw around the tool with one finger." }
+        hint = nil
+        Task {
+            // Prefer the full-resolution instance. If the old outline surrounds
+            // the target, use a fresh point prompt to separate overlapping objects.
+            if let instances, old?.mask[Int(p.x), Int(p.y)] != 1 || samStatus == "unavailable" {
+                let selected = await Self.offMain {
+                    Self.visionOutline(img, instances: instances, at: p, minArea: minA)
+                }
+                guard token == photoToken else { return }
+                if let selected, selected.ring != old?.ring {
+                    busy = false
+                    commit(selected, newSubject: true)
+                    return
+                }
+            }
+            let point = SAM2Engine.Prompt(x: p.x, y: p.y, label: 1)
+            let selected = await samOutline(at: p, token: token)
+            guard token == photoToken else { return }
+            busy = false
+            if let selected, selected.ring != old?.ring {
+                commit(selected, points: [point], newSubject: true)
+            } else {
+                hint = "Try the middle of the tool, or drag to trace its edge."
+            }
+        }
+    }
+
+    /// Keep interior anchors when adding or excluding a part. A single positive
+    /// point on a handle often segments just the handle, losing the tool head.
+    func tap(at p: CGPoint, include: Bool) {
+        guard phase == .editing, !busy, !findingOutline, include || outline != nil else { return }
+        let token = photoToken, old = outline, previous = prompts, minA = minAreaPx
+        busy = true
+        hint = nil
+        Task {
+            guard await encodeTask?.value == true, let engine, token == photoToken else {
+                if token == photoToken { busy = false; hint = "Trace the edge with your finger." }
                 return
             }
-            let prompts = pts.map { SAM2Engine.Prompt(x: Double($0.x), y: Double($0.y), label: 1) }
-            let s = await Self.onSAMQueue { (try? engine.predictMask(prompts: prompts)).flatMap { OutlineCorrection.initialOutline(mask: $0, minAreaPx: minA) } }
-            guard self.photoToken == token else { return }
-            self.busy = false
-            if let s {
-                self.push(previous?.ring ?? [])
-                self.outline = s
-                self.outlineFromTaps = true
-                self.hint = "Tap a part it missed, or retrace with one finger."
-                self.refitScaleIfNeeded()
-            } else {
-                self.hint = "Nothing found there — tap the middle of the tool, or draw around it."
+            let result = await Self.onSAMQueue { () -> (OutlineState, [SAM2Engine.Prompt])? in
+                var points = previous
+                if points.isEmpty, let old {
+                    points = OutlineCorrection.deepAnchors(mask: old.mask, avoid: nil, count: 2).map {
+                        .init(x: $0.x, y: $0.y, label: 1)
+                    }
+                }
+                points.removeAll { hypot($0.x - p.x, $0.y - p.y) < 6 }
+                if points.count >= SAM2Engine.maxPrompts { points.remove(at: 2) }
+                points.append(.init(x: p.x, y: p.y, label: include ? 1 : 0))
+                guard points.contains(where: { $0.label == 1 }),
+                      let mask = try? engine.predictMask(prompts: points),
+                      let next = OutlineCorrection.initialOutline(mask: mask, minAreaPx: minA) else { return nil }
+                return (next, points)
             }
+            guard token == photoToken else { return }
+            busy = false
+            if let (next, points) = result { commit(next, points: points) }
+            else { hint = "Try a point closer to the middle of the part, or trace its edge." }
         }
+    }
+
+    private var current: Edit { Edit(ring: outline?.ring ?? [], prompts: prompts, subjectID: subjectID) }
+
+    private func commit(_ next: OutlineState?, points: [SAM2Engine.Prompt] = [], newSubject: Bool = false) {
+        undoStack.append(current)
+        if undoStack.count > maxUndo { undoStack.removeFirst() }
+        redoStack.removeAll()
+        if newSubject { subjectID = UUID() }
+        install(next, points: points)
+    }
+
+    private func install(_ next: OutlineState?, points: [SAM2Engine.Prompt]) {
+        outline = next
+        prompts = points
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
+        lastMethod = nil
+        hint = nil
+        measureOutline()
+    }
+
+    private func restore(_ edit: Edit) {
+        guard let img = workImage else { return }
+        let ring = edit.ring
+        let state = ring.isEmpty ? nil : OutlineState(ring: ring, mask: OutlineEngine.rasterize(ring, width: img.width, height: img.height))
+        subjectID = edit.subjectID
+        install(state, points: edit.prompts)
     }
 
     func undo() {
-        guard let ring = undoStack.popLast(), let img = workImage else { return }
-        canUndo = !undoStack.isEmpty
-        outline = ring.count >= 3 ? OutlineState(ring: ring, mask: OutlineEngine.rasterize(ring, width: img.width, height: img.height)) : nil
+        guard !busy, let edit = undoStack.popLast() else { return }
+        redoStack.append(current)
+        restore(edit)
     }
 
-    /// Back to the automatic outline (the edits are forgotten).
-    func reset() {
-        outline = automaticOutline
-        undoStack = []; canUndo = false; tapPoints = []; outlineFromTaps = false
+    func redo() {
+        guard !busy, let edit = redoStack.popLast() else { return }
+        undoStack.append(current)
+        restore(edit)
     }
+
+    func reset() {
+        if edited {
+            commit(automaticOutline)
+            subjectID = nil
+        }
+    }
+    func clearOutline() { if outline != nil { commit(nil) } }
 
     func retake() {
         photoToken += 1
         clearPhoto()
-        hint = nil
         phase = .aiming
-    }
-
-    private func push(_ ring: [CGPoint]) {
-        undoStack.append(ring)
-        if undoStack.count > maxUndo { undoStack.removeFirst() }
-        canUndo = true
     }
 
     // MARK: - Scale
 
-    private func refitScaleIfNeeded() {
-        guard plane == nil, let s = still, let K = workIntrinsics, let m = outline?.mask else { return }
-        let token = photoToken
-        Task { [weak self] in
-            let p = await Self.offMain { Self.fitScalePlane(s, workK: K, toolMask: m) }
-            if let self, self.photoToken == token { self.setScale(p, still: s) }
+    /// Refit after every mask change, even if the first fit succeeded. An older
+    /// measurement must never overwrite the result of a new stroke or retake.
+    private func measureOutline() {
+        measurementID += 1
+        let id = measurementID
+        measuredThicknessMm = nil
+        measuring = false
+        guard let s = still, let k = workIntrinsics, let mask = outline?.mask else {
+            plane = nil; hasLidarScale = false; scaleStatus = ""
+            return
+        }
+        measuring = true
+        Task {
+            let result = await Self.offMain { () -> (Plane?, Double?) in
+                let fit = Self.fitScalePlane(s, workK: k, toolMask: mask)
+                let height = fit.flatMap { Self.measureThickness(s, workK: k, toolMask: mask, plane: $0) }
+                return (fit, height)
+            }
+            guard id == measurementID else { return }
+            setScale(result.0, still: s)
+            measuredThicknessMm = hasLidarScale ? result.1 : nil
+            measuring = false
         }
     }
 
@@ -300,55 +417,77 @@ final class ToolCaptureModel: ObservableObject {
         }
     }
 
-    /// The outline in millimetres + the `scale` record (docs/tool-library.md). Order: LiDAR plane; else the typed
-    /// longest side; else an ASSUMED 40 cm distance, labelled as such so the website can show it is not to scale.
+    /// A measured length overrides scale, retaining the tilt correction and the
+    /// point order used by the browser's photo-to-mm mapping.
     func polygonMm(thicknessMm: Double?, longestSideMm: Double?) -> (ring: [CGPoint], scale: [String: Any])? {
-        guard let ring = outline?.ring, ring.count >= 3, let K = workIntrinsics else { return nil }
-        if let plane, hasLidarScale {
-            let (mm, mmPerPx) = OutlineEngine.projectToPlane(ring, intrinsics: K, plane: plane, raisedByMm: thicknessMm ?? 0)
-            guard mm.count >= 3 else { return nil }
-            return (mm, ["method": "lidar_plane", "mm_per_px": round4(mmPerPx), "distance_mm": round1(plane.distanceM * 1000),
-                         "tilt_deg": round1(plane.tiltDeg), "plane_inliers": round4(plane.inlierFraction)])
-        }
-        let bb = OutlineEngine.boundingBox(ring)
-        let longPx = max(bb.width, bb.height)
-        guard longPx > 0 else { return nil }
-        let mmPerPx: Double
+        guard !measuring, let ring = outline?.ring, ring.count >= 3, let k = workIntrinsics else { return nil }
+        var mm: [CGPoint], mmPerPx: Double
         var scale: [String: Any]
-        if let L = longestSideMm, L > 0 {
-            mmPerPx = L / longPx
-            scale = ["method": "manual_length", "mm_per_px": round4(mmPerPx), "longest_side_mm": L]
+        if let plane, hasLidarScale {
+            (mm, mmPerPx) = OutlineEngine.projectToPlane(ring, intrinsics: k, plane: plane, raisedByMm: thicknessMm ?? 0)
+            guard mm.count == ring.count, mmPerPx > 0 else { return nil }
+            scale = ["method": "lidar_plane", "distance_mm": round1(plane.distanceM * 1000),
+                     "tilt_deg": round1(plane.tiltDeg), "plane_inliers": round4(plane.inlierFraction)]
         } else {
-            mmPerPx = 400.0 / K.fx
-            scale = ["method": "assumed_distance", "mm_per_px": round4(mmPerPx), "distance_mm": 400.0]
+            let bb = OutlineEngine.boundingBox(ring)
+            mmPerPx = 400 / k.fx
+            mm = ring.map { CGPoint(x: ($0.x - bb.minX) * mmPerPx, y: ($0.y - bb.minY) * mmPerPx) }
+            scale = ["method": "assumed_distance", "distance_mm": 400.0]
         }
-        let mm = ring.map { CGPoint(x: (Double($0.x) - Double(bb.minX)) * mmPerPx, y: (Double($0.y) - Double(bb.minY)) * mmPerPx) }
+        if let length = longestSideMm {
+            let span = OutlineEngine.toolSize(mm).width
+            guard span > 0, length.isFinite, length > 0 else { return nil }
+            let factor = length / span
+            mm = mm.map { CGPoint(x: $0.x * factor, y: $0.y * factor) }
+            mmPerPx *= factor
+            if !hasLidarScale { scale.removeValue(forKey: "distance_mm") }
+            scale["method"] = "manual_length"
+            scale["longest_side_mm"] = length
+        }
+        scale["mm_per_px"] = round4(mmPerPx)
         return (mm, scale)
     }
 
-    /// Size of the outline in mm for the details sheet ("212 × 48 mm"), nil when nothing gives a scale.
     func sizeMm(thicknessMm: Double?, longestSideMm: Double?) -> CGSize? {
-        guard hasLidarScale || (longestSideMm ?? 0) > 0, let r = polygonMm(thicknessMm: thicknessMm, longestSideMm: longestSideMm) else { return nil }
-        return OutlineEngine.boundingBox(r.ring).size
+        guard hasLidarScale || longestSideMm != nil, let result = polygonMm(thicknessMm: thicknessMm, longestSideMm: longestSideMm) else { return nil }
+        return OutlineEngine.toolSize(result.ring)
     }
 
     // MARK: - Save
 
     /// Builds the ToolRecord + photo, queues it (disk first), and kicks an upload. Returns the saved name.
-    func save(name rawName: String, thicknessMm: Double?, longestSideMm: Double?, jobId: String, jobName: String,
+    func save(name rawName: String, thicknessMm: Double?, longestSideMm: Double?,
               uploads: PendingUploads, settings: AppSettings) async -> String? {
+        guard (phase == .editing || phase == .details), !busy, !measuring else { return nil }
+        saveError = nil
         guard let poly = polygonMm(thicknessMm: thicknessMm, longestSideMm: longestSideMm), let s = still else {
-            hint = "There is no outline to save yet."
+            saveError = "Check the outline and thickness before saving."
+            phase = .details
             return nil
         }
+        guard OutlineEngine.area(poly.ring) >= 25 else {
+            saveError = "This outline is smaller than 25 mm². Check the length or retrace the tool."
+            phase = .details
+            return nil
+        }
+        savingDetails = phase == .details
         phase = .saving
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Tool \(toolsInJob + 1)" : String(rawName.prefix(80))
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Tool \(toolCount + 1)" : String(rawName.prefix(80))
         let id = Self.newToolId()
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
         iso.timeZone = TimeZone(identifier: "UTC")
+        // The same outline in the UPLOADED photo's pixels (the photo goes up at <= 2000 px, the outline was drawn on
+        // the <= 2048 px working copy): the server pairs it with polygon_mm, point for point, to learn how this photo
+        // maps to millimetres, so the outline can be redrawn on the website later.
+        let uploadLong = Double(min(2000, max(s.image.width, s.image.height)))
+        let resize = uploadLong / Double(max(s.image.width, s.image.height))
+        let sx = (Double(s.image.width) * resize).rounded() / imageSize.width
+        let sy = (Double(s.image.height) * resize).rounded() / imageSize.height
+        let outlinePx = (outline?.ring ?? []).map { [round2(Double($0.x) * sx), round2(Double($0.y) * sy)] }
         let record: [String: Any] = [
             "id": id, "name": name,
+            "outline_px": outlinePx,
             "thickness_mm": thicknessMm.map { $0 as Any } ?? NSNull(),
             "polygon_mm": poly.ring.map { [round2(Double($0.x)), round2(Double($0.y))] },
             "captured_at": iso.string(from: capturedAt),
@@ -360,18 +499,18 @@ final class ToolCaptureModel: ObservableObject {
         let image = s.image
         let jpeg = await Self.offMain { Self.jpeg(image, longestSide: 2000, quality: 0.9) }
         guard let json = try? JSONSerialization.data(withJSONObject: record), let jpeg else {
-            hint = "Could not prepare the tool for upload."
+            saveError = "Could not prepare the tool for upload."
             phase = .details
             return nil
         }
         do {
-            try uploads.enqueue(toolId: id, jobId: jobId, jobName: jobName, toolJSON: json, photoJPEG: jpeg)
+            try uploads.enqueue(toolId: id, toolJSON: json, photoJPEG: jpeg)
         } catch {
-            hint = "Could not save on the phone: \(error.localizedDescription)"
+            saveError = "Could not save on the phone: \(error.localizedDescription)"
             phase = .details
             return nil
         }
-        toolsInJob += 1
+        toolCount += 1
         uploads.flush(settings: settings)
         photoToken += 1
         clearPhoto()
@@ -380,14 +519,12 @@ final class ToolCaptureModel: ObservableObject {
         return name
     }
 
-    /// "N tools in <job>": the server's count plus what is still queued here; offline, the queue alone is a floor.
-    func refreshCount(jobId: String, settings: AppSettings, uploads: PendingUploads) async {
-        let queued = uploads.pending(forJob: jobId)
-        if jobId.hasPrefix("local-") { toolsInJob = queued; return }
-        if let tools = try? await LibraryClient(base: settings.apiBase).listTools(jobId: jobId) {
-            toolsInJob = tools.count + uploads.pending(forJob: jobId)
+    /// "N tools in your toolset": the server's count plus what is still queued here; offline, the queue is a floor.
+    func refreshCount(settings: AppSettings, uploads: PendingUploads) async {
+        if let tools = try? await LibraryClient(base: settings.apiBase).toolset() {
+            toolCount = tools.count + uploads.pendingCount
         } else {
-            toolsInJob = max(toolsInJob, queued)
+            toolCount = max(toolCount, uploads.pendingCount)
         }
     }
 
@@ -441,28 +578,38 @@ final class ToolCaptureModel: ObservableObject {
         return ok ? OutlineEngine.gradientMagnitude(gray: gray, width: w, height: h) : nil
     }
 
-    /// Vision's foreground instance mask (iOS 17): the instance under the image centre, else the largest, at image size.
-    nonisolated static func foregroundMask(_ img: CGImage) -> BitMask? {
+    nonisolated private static func foregroundInstances(_ img: CGImage) -> Foreground? {
         let req = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cgImage: img, orientation: .up, options: [:])
         do { try handler.perform([req]) } catch { return nil }
         guard let obs = req.results?.first, !obs.allInstances.isEmpty else { return nil }
-        // pick the instance from the low-res label map
+        return Foreground(observation: obs, handler: handler)
+    }
+
+    /// Vision's labels and the working image are upright. Use the pixel under the
+    /// crosshair or finger. Only an automatic centre miss may look for a nearby label.
+    nonisolated private static func visionOutline(_ img: CGImage, instances: Foreground,
+                                                 at point: CGPoint?, minArea: Int) -> OutlineState? {
+        let obs = instances.observation, handler = instances.handler
         let labels = obs.instanceMask
-        CVPixelBufferLockBaseAddress(labels, .readOnly)
-        let lw = CVPixelBufferGetWidth(labels), lh = CVPixelBufferGetHeight(labels), lrb = CVPixelBufferGetBytesPerRow(labels)
-        var chosen: Int?
-        if let base = CVPixelBufferGetBaseAddress(labels)?.assumingMemoryBound(to: UInt8.self) {
-            let c = Int(base[(lh / 2) * lrb + lw / 2])
-            if c != 0, obs.allInstances.contains(c) { chosen = c }
-            if chosen == nil {
-                var counts = [Int](repeating: 0, count: 256)
-                for y in 0..<lh { for x in 0..<lw { counts[Int(base[y * lrb + x])] += 1 } }
-                chosen = obs.allInstances.max { counts[min(255, $0)] < counts[min(255, $1)] }
-            }
-        }
-        CVPixelBufferUnlockBaseAddress(labels, .readOnly)
-        guard let inst = chosen,
+        let lw = CVPixelBufferGetWidth(labels), lh = CVPixelBufferGetHeight(labels), stride = CVPixelBufferGetBytesPerRow(labels)
+        guard lw > 0, lh > 0, CVPixelBufferGetPixelFormatType(labels) == kCVPixelFormatType_OneComponent8,
+              CVPixelBufferLockBaseAddress(labels, .readOnly) == kCVReturnSuccess else { return nil }
+        let hit: (Int, CGPoint)? = {
+            defer { CVPixelBufferUnlockBaseAddress(labels, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(labels)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let sx = CGFloat(img.width) / CGFloat(lw), sy = CGFloat(img.height) / CGFloat(lh)
+            let seed: CGPoint
+            if let point {
+                seed = point
+            } else if let nearby = OutlineCorrection.nearCentre(width: lw, height: lh, label: { base[$1 * stride + $0] }) {
+                seed = CGPoint(x: nearby.x * sx, y: nearby.y * sy)
+            } else { return nil }
+            let x = min(lw - 1, Int(seed.x / sx)), y = min(lh - 1, Int(seed.y / sy))
+            let label = Int(base[y * stride + x])
+            return label > 0 && obs.allInstances.contains(label) ? (label, seed) : nil
+        }()
+        guard let (inst, seed) = hit,
               let buf = try? obs.generateScaledMaskForImage(forInstances: IndexSet(integer: inst), from: handler) else { return nil }
         CVPixelBufferLockBaseAddress(buf, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
@@ -478,7 +625,32 @@ final class ToolCaptureModel: ObservableObject {
                 if row[sx] > 0.5 { m.data[y * W + x] = 1 }
             }
         }
-        return m.count > 0 ? m : nil
+        return OutlineCorrection.initialOutline(mask: m, minAreaPx: minArea, at: seed)
+    }
+
+    /// How far the tool stands above the surface it lies on, in mm: the 90th percentile height of the LiDAR samples
+    /// whose ray lands on the tool in the photo (the same mapping as `fitScalePlane`). nil when there are too few
+    /// samples or the tool is thinner than the sensor can tell from the table (~4 mm) — then the field stays empty.
+    nonisolated static func measureThickness(_ s: CaptureController.StillCapture, workK: CameraIntrinsics?, toolMask: BitMask?, plane: Plane) -> Double? {
+        guard let depth = s.depth, let dK = s.depthIntrinsics, let workK, let m = toolMask, s.depthWidth > 0, s.depthHeight > 0 else { return nil }
+        let dw = s.depthWidth, dh = s.depthHeight
+        var heights = [Double]()
+        for y in 0..<dh {
+            for x in 0..<dw {
+                let z = Double(depth[y * dw + x])
+                guard z.isFinite, z > 0 else { continue }
+                let X = (Double(x) - dK.cx) / dK.fx, Y = (Double(y) - dK.cy) / dK.fy
+                let u = Int(floor(workK.fx * X + workK.cx + 0.5)), v = Int(floor(workK.fy * Y + workK.cy + 0.5))
+                guard u >= 0, v >= 0, u < m.width, v < m.height, m[u, v] != 0 else { continue }
+                // the plane's normal points at the camera, so a point above the surface has dot(n, P) - d > 0
+                let h = (simd_dot(plane.normal, SIMD3<Double>(X * z, Y * z, z)) - plane.d) * 1000
+                if h > 0 { heights.append(h) }
+            }
+        }
+        guard heights.count >= 30 else { return nil }
+        heights.sort()
+        let t = heights[min(heights.count - 1, Int(Double(heights.count) * 0.9))]
+        return t >= 4 && t <= 300 ? t.rounded() : nil
     }
 
     /// Fit the surface the tool lies on: depth pixels whose RAY lands on the tool in the photo are excluded (mapped

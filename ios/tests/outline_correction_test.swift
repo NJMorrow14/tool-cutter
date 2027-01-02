@@ -134,5 +134,72 @@ do {
     check(abs(a - .pi * 3600) / (.pi * 3600) < 0.03, "loop -> outline, area \(f(a)) ~ \(f(.pi * 3600))")
 }
 
+do {
+    let stray = [CGPoint(x: 0, y: 18), CGPoint(x: 180, y: 5), CGPoint(x: 375, y: 20)]
+    let result = OutlineCorrection.applyStroke(state: state, stroke: stray, imageWidth: W, imageHeight: H, gradient: nil, sam: nil)
+    check(result == state, "background swipe leaves the original mask and edge untouched")
+    check(OutlineCorrection.outlineFromLoop(stroke, imageWidth: W, imageHeight: H, minAreaPx: 100) == nil,
+          "an open arc does not become a closed tool")
+}
+
+do {
+    // A small centred tool and a much larger neighbour returned by one mask.
+    var mask = BitMask(width: W, height: H)
+    for y in 15..<380 { for x in 10..<170 { mask[x, y] = 1 } }
+    for y in 184..<216 { for x in 186..<214 { mask[x, y] = 1 } }
+    let target = CGPoint(x: 200, y: 200)
+    let a = OutlineCorrection.initialOutline(mask: mask, minAreaPx: 100, at: target)
+    let b = OutlineCorrection.initialOutline(mask: mask, minAreaPx: 100, at: CGPoint(x: 40, y: 82))
+    check(a?.mask[200, 200] == 1 && a?.mask[40, 82] == 0, "small centred tool wins over larger neighbour")
+    check(b?.mask[40, 82] == 1 && b?.mask[200, 200] == 0, "tap switches to the other component")
+    for p in [CGPoint(x: 278, y: 312), CGPoint(x: -1, y: 0), CGPoint(x: W, y: H)] {
+        check(OutlineCorrection.initialOutline(mask: mask, minAreaPx: 100, at: p) == nil, "miss never selects the largest component")
+    }
+    check(OutlineCorrection.initialOutline(mask: mask, minAreaPx: 1000, at: target) == nil, "tiny fleck cannot redirect selection")
+    mask.data = mask.data.map { 1 - $0 }
+    check(OutlineCorrection.initialOutline(mask: mask, minAreaPx: 100, at: CGPoint(x: 276, y: 220)) == nil,
+          "background surrounding the tools is rejected")
+}
+do {
+    var mask = BitMask(width: W, height: H)
+    for y in 10..<360 { for x in 0..<115 { mask[x, y] = 1 } }
+    mask[202, 200] = 2
+    func nearest() -> CGPoint? { OutlineCorrection.nearCentre(width: W, height: H) { mask[$0, $1] } }
+    check(nearest() == nil, "empty centre ignores a speck and a distant bystander")
+    for y in 180..<221 { for x in 210..<240 { mask[x, y] = 3 } }
+    check(nearest() == CGPoint(x: 211.5, y: 200.5), "open jaws find a nearby interior seed")
+}
+do {
+    let grip: [Float] = [0,0,1,1,0,0,0,0,0,0]
+    let body: [Float] = [0,1,1,1,1,1,0,0,0,0]
+    let other: [Float] = [0,0,0,0,0,1,1,1,1,1]
+    let bench = [Float](repeating: 1, count: 10)
+    check(SAM2Engine.wholeCandidate([grip, body, bench], scores: [0.97,0.90,0.98], seed: 2) == 1,
+          "a confident whole-tool mask beats a grip or the bench")
+    check(SAM2Engine.wholeCandidate([grip, body, other], scores: [0.96,0.41,0.98], seed: 2) == 0,
+          "reject uncertain masks and candidates missing the tap")
+}
+
+do {
+    let target = CGPoint(x: 200, y: 200)
+    var detail = BitMask(width: W, height: H), tool = detail, desk = detail
+    for y in 180..<220 { for x in 178..<222 { detail[x, y] = 1 } }
+    for y in 170..<230 { for x in 80..<320 { tool[x, y] = 1 } }
+    for y in 90..<260 { for x in 0..<W { desk[x, y] = 1 } }
+    var calls = [[Int]]()
+    let chosen = OutlineCorrection.pick(at: target, width: W, height: H, minArea: 200) { prompts in
+        calls.append(prompts.map(\.label))
+        return prompts.count == 1 ? detail : tool
+    }
+    check(calls == [[1], [2, 3, 1]], "fresh pick asks about the tap and its local context only")
+    check(chosen?.mask[100, 200] == 1, "pick expands a label into the surrounding tool")
+    let miss = OutlineCorrection.pick(at: target, width: W, height: H, minArea: 200) { _ in desk }
+    check(miss == nil, "desktop across the frame cannot become a pocket")
+    let kept = OutlineCorrection.pick(at: target, width: W, height: H, minArea: 200) { prompts in
+        prompts.count == 1 ? detail : desk
+    }
+    check(kept?.mask[200, 200] == 1 && kept?.mask[100, 200] == 0, "ignore a background expansion")
+}
+
 print(failures == 0 ? "ALL OUTLINE CORRECTION CHECKS PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

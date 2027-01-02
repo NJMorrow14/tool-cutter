@@ -47,6 +47,10 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         if let best = ARWorldTrackingConfiguration.supportedVideoFormats.max(by: { $0.imageResolution.width < $1.imageResolution.width }) {
             config.videoFormat = best
         }
+        lastFrame = nil
+        smoothedHeight = 0
+        cameraHeightMm = 0
+        hasDepth = false
         session.delegate = self
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
         statusText = Self.supportsDepth ? "Hold the phone flat above the drawer" : "No LiDAR: outlines only, heights typed later"
@@ -171,7 +175,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         var timestamp: Double
     }
 
-    /// Full-resolution still for one tool + the latest live frame's LiDAR depth, both rotated upright.
+    /// One upright exposure. With LiDAR use the matching colour frame, otherwise request a high-resolution still.
     ///
     /// ROTATION. ARKit delivers `capturedImage` in the sensor's native landscape orientation (W x H, W > H); this app
     /// is portrait-only (Info: UISupportedInterfaceOrientations_iPhone = Portrait), and for the rear camera held in
@@ -190,21 +194,22 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         await MainActor.run { isCapturing = true }
         defer { Task { @MainActor in self.isCapturing = false } }
         guard let live = lastFrame else { throw APIError.transport("Camera not ready") }
-        // depth from the LIVE frame, read now (the high-resolution frame carries none)
+        // Moving even a few mm between the depth and a later still shifts the mask used
+        // to measure thickness. The session already uses the largest video format.
+        var frame = live
+        if live.sceneDepth == nil, let high = try? await session.captureHighResolutionFrame() { frame = high }
         var depth: [Float]?
         var dW = 0, dH = 0
         var depthK: CameraIntrinsics?
-        if let sd = live.sceneDepth, let dp = SweepRecorder.depthPayload(sd.depthMap, confidence: sd.confidenceMap) {
+        if let sd = frame.sceneDepth, let dp = SweepRecorder.depthPayload(sd.depthMap, confidence: sd.confidenceMap) {
             let raw: [Float] = dp.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
             let r = Self.rotateUpright(raw, width: dp.width, height: dp.height)
             depth = r; dW = dp.height; dH = dp.width
-            let lk = live.camera.intrinsics
+            let lk = frame.camera.intrinsics
             let liveK = CameraIntrinsics(fx: Double(lk.columns.0.x), fy: Double(lk.columns.1.y), cx: Double(lk.columns.2.x), cy: Double(lk.columns.2.y),
-                                         width: CVPixelBufferGetWidth(live.capturedImage), height: CVPixelBufferGetHeight(live.capturedImage))
+                                         width: CVPixelBufferGetWidth(frame.capturedImage), height: CVPixelBufferGetHeight(frame.capturedImage))
             depthK = Self.rotatedUpright(liveK.scaled(toWidth: dp.width, height: dp.height))
         }
-        var frame: ARFrame = live
-        if let hi = try? await session.captureHighResolutionFrame() { frame = hi }
         let pb = frame.capturedImage
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         let k = frame.camera.intrinsics

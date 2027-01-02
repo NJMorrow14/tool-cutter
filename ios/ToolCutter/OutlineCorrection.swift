@@ -23,18 +23,92 @@ public enum OutlineCorrection {
         max(12, 0.02 * Double(max(w, h)))
     }
 
-    /// Mask -> the outline the person first sees: largest component, simplified, smoothed, and its own raster.
-    public static func initialOutline(mask: BitMask, minAreaPx: Int) -> OutlineState? {
-        guard let traced = OutlineEngine.largestComponentPolygon(mask: mask, minArea: minAreaPx) else { return nil }
+    /// Fallback for a hole between handles or jaws. Require a small patch of
+    /// continuous foreground and never reach out to tools at the edge of the frame.
+    static func nearCentre(width: Int, height: Int, label: (Int, Int) -> UInt8) -> CGPoint? {
+        let cx = width / 2, cy = height / 2
+        let radius = min(width, height) / 7
+        guard radius > 0 else { return nil }
+        var best = radius * radius + 1
+        var point: CGPoint?
+        for y in (cy - radius)...(cy + radius) {
+            for x in (cx - radius)...(cx + radius) {
+                let d = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+                guard d < best else { continue }
+                let l = label(x, y)
+                guard l != 0, label(x - 1, y) == l, label(x + 1, y) == l,
+                      label(x, y - 1) == l, label(x, y + 1) == l else { continue }
+                best = d
+                point = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5)
+            }
+        }
+        return point
+    }
+
+    /// Use the largest component for automatic detection, or the exact component under a deliberate tap.
+    public static func initialOutline(mask: BitMask, minAreaPx: Int, at point: CGPoint? = nil) -> OutlineState? {
+        guard let traced = OutlineEngine.componentPolygon(mask: mask, minArea: minAreaPx, containing: point) else { return nil }
+        // A tap on the bench can return the entire background with holes for the tools.
+        // Test the outer contour, since pockets deliberately fill those holes.
+        if point != nil {
+            let rect = OutlineEngine.boundingBox(traced)
+            guard rect.width < 0.98 * Double(mask.width), rect.height < 0.98 * Double(mask.height),
+                  OutlineEngine.area(traced) <= 0.85 * Double(mask.width * mask.height) else { return nil }
+        }
         var ring = OutlineEngine.simplify(traced, tolerance: 1.0)
         if ring.count >= 3 { ring = OutlineEngine.smooth(ring, sigma: 2, step: 2) }
         guard ring.count >= 3 else { return nil }
-        return OutlineState(ring: ring, mask: OutlineEngine.rasterize(ring, width: mask.width, height: mask.height))
+        let filled = OutlineEngine.rasterize(ring, width: mask.width, height: mask.height)
+        if let point, filled[Int(point.x), Int(point.y)] == 0 { return nil }
+        return OutlineState(ring: ring, mask: filled)
+    }
+
+    /// A small point prediction may be the logo or handle. Ask once for surrounding
+    /// context, reusing the existing image embedding. Never broaden a correction.
+    static func pick(at point: CGPoint, width: Int, height: Int, minArea: Int,
+                     predict: ([SAM2Engine.Prompt]) throws -> BitMask) -> OutlineState? {
+        let tap = SAM2Engine.Prompt(x: point.x, y: point.y, label: 1)
+        guard let mask = try? predict([tap]), mask.width == width, mask.height == height else { return nil }
+        let first = initialOutline(mask: mask, minAreaPx: minArea, at: point)
+        let frame = Double(width * height)
+        let area = first.map { OutlineEngine.area($0.ring) } ?? 0
+        if area >= 0.03 * frame { return first }
+        // If the point landed on a broad background, a box can carve a false tool out of the desk.
+        if first == nil, Double(mask.count) > 0.20 * frame { return nil }
+        func expand(_ previous: OutlineState?, in rect: CGRect) -> OutlineState? {
+            let box = [SAM2Engine.Prompt(x: max(0, rect.minX), y: max(0, rect.minY), label: 2),
+                       SAM2Engine.Prompt(x: min(Double(width - 1), rect.maxX), y: min(Double(height - 1), rect.maxY), label: 3)]
+            guard let expanded = try? predict(box + [tap]), expanded.width == width, expanded.height == height,
+                  let whole = initialOutline(mask: expanded, minAreaPx: minArea, at: point) else { return nil }
+            let fullArea = OutlineEngine.area(whole.ring)
+            guard fullArea < 0.20 * frame else { return nil }
+            if let previous {
+                let priorArea = OutlineEngine.area(previous.ring)
+                guard fullArea > 1.12 * priorArea else { return nil }
+                var shared = 0
+                for i in previous.mask.data.indices where previous.mask.data[i] != 0 && whole.mask.data[i] != 0 { shared += 1 }
+                if Double(shared) < 0.80 * priorArea { return nil }
+            }
+            return whole
+        }
+        let r = 0.30 * Double(min(width, height))
+        let box = CGRect(x: point.x - r, y: point.y - r, width: 2 * r, height: 2 * r)
+        guard let whole = expand(first, in: box) else { return first }
+        // An off-centre tap on the handle of a long tool can truncate the other
+        // end at the prompt boundary. Allow a single extension around the new bounds.
+        let rect = OutlineEngine.boundingBox(whole.ring)
+        let pad = 0.23 * max(rect.width, rect.height)
+        if !box.insetBy(dx: 0.05 * r, dy: 0.05 * r).contains(rect),
+           hypot(rect.midX - point.x, rect.midY - point.y) > 0.2 * r,
+           let longer = expand(whole, in: rect.insetBy(dx: -pad, dy: -pad)) { return longer }
+        return whole
     }
 
     /// A closed finger loop drawn when there is no outline at all (no Vision, no SAM): the loop IS the outline.
     public static func outlineFromLoop(_ stroke: [CGPoint], imageWidth w: Int, imageHeight h: Int, minAreaPx: Int) -> OutlineState? {
-        guard stroke.count >= 8 else { return nil }
+        guard stroke.count >= 8,
+              sqrt(OutlineEngine.dist2(stroke[0], stroke[stroke.count - 1])) <= 0.15 * OutlineEngine.polylineLength(stroke)
+        else { return nil }
         var ring = OutlineEngine.simplify(stroke, tolerance: 1.0)
         if ring.count < 3 { return nil }
         ring = OutlineEngine.smooth(ring, sigma: 1.5, step: 2)
@@ -60,10 +134,20 @@ public enum OutlineCorrection {
         guard stroke.count >= 2, state.ring.count >= 3, OutlineEngine.polylineLength(stroke) >= 3 else { return (state, .geometric) }
         let r = corridorRadius(imageWidth: w, imageHeight: h)
 
+        // Reject a stray swipe in the background instead of joining it to the
+        // nearest edge with two long spikes. Small overshoots are still fine.
+        let edge = state.ring + [state.ring[0]]
+        let tolerance = 2 * r
+        guard OutlineEngine.polylineDist2(stroke[0], edge) <= tolerance * tolerance,
+              OutlineEngine.polylineDist2(stroke[stroke.count - 1], edge) <= tolerance * tolerance else {
+            return (state, .geometric)
+        }
+
         // (a) geometric: the stroke replaces the nearest run of the outline. `splice` is OutlineEngine.replaceRun's rule
         // (cut at the vertices nearest the stroke's ends, replace the closer arc) with a LOCAL repair: replaceRun
         // re-traces the whole ring when a join makes a tiny loop, which moved every vertex 0.1-0.3 px per stroke.
         let geo = splice(state.ring, with: stroke)
+        guard geo != state.ring else { return (state, .geometric) }
         let corridor = OutlineEngine.corridorMask(stroke: stroke, radius: r, width: w, height: h)
 
         var ring = geo
@@ -265,9 +349,7 @@ public enum OutlineCorrection {
         var kept: [Int]
         var tail: [CGPoint]
         if i0 == i1 {
-            if OutlineEngine.polylineLength(run) < 2 { return ring }
-            kept = arc(i0, i0) + [i0]
-            tail = run
+            return ring
         } else {
             let a = arc(i0, i1), b = arc(i1, i0)
             func meanDist(_ idx: [Int]) -> Double {

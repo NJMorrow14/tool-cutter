@@ -6,7 +6,9 @@ export const PAGES: Record<PageSize, { w: number; h: number; label: string }> = 
   a4: { w: 210, h: 297, label: 'A4' },
 };
 
-export interface PrintItem { name: string; polygon_mm: number[][]; thickness_mm?: number | null }
+/** `inner`: more rings in the same coordinates, drawn inside `polygon_mm` (the paper test: polygon_mm is the holder's
+ *  edge, inner its pockets); `labels` name them; `note` is added to the size line. */
+export interface PrintItem { name: string; polygon_mm: number[][]; thickness_mm?: number | null; inner?: number[][][]; labels?: { text: string; x: number; y: number }[]; note?: string }
 export interface PrintOpts { page: PageSize; landscape: boolean; margin_mm: number; overlap_mm: number }
 export const PRINT_DEFAULTS: PrintOpts = { page: 'letter', landscape: false, margin_mm: 10, overlap_mm: 10 };
 
@@ -56,6 +58,8 @@ export function outlineSheetHtml(items: PrintItem[], opts: PrintOpts = PRINT_DEF
     const ny = Math.max(1, Math.ceil((h - opts.overlap_mm) / stepY));
     const local = poly.map(([x, y]) => [x - x0, y - y0]);
     const d = polyToPath(local);
+    const innerD = (item.inner ?? []).map((r) => polyToPath(r.map(([x, y]) => [x - x0, y - y0]))).join(' ');
+    const labels = (item.labels ?? []).map((l) => `<text x="${f(l.x - x0)}" y="${f(l.y - y0)}" font-size="3.6" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">${esc(l.text)}</text>`).join('');
 
     for (let ty = 0; ty < ny; ty++) {
       for (let tx = 0; tx < nx; tx++) {
@@ -69,11 +73,12 @@ export function outlineSheetHtml(items: PrintItem[], opts: PrintOpts = PRINT_DEF
   <svg width="${f(pw)}mm" height="${f(ph)}mm" viewBox="0 0 ${f(pw)} ${f(ph)}" xmlns="http://www.w3.org/2000/svg">
     <text x="${f(m)}" y="${f(m + 5)}" font-size="4.2" font-weight="bold" font-family="Helvetica, Arial, sans-serif">${esc(item.name)}</text>
     <text x="${f(m)}" y="${f(m + 10)}" font-size="3.2" font-family="Helvetica, Arial, sans-serif">${f(w)} × ${f(h)} mm${
-      item.thickness_mm ? ` · ${f(item.thickness_mm)} mm thick` : ''} · 1:1${tile} · ${esc(stamp)}</text>
+      item.thickness_mm ? ` · ${f(item.thickness_mm)} mm thick` : ''} · 1:1${item.note ? ` · ${esc(item.note)}` : ''}${tile} · ${esc(stamp)}</text>
     <clipPath id="${clipId}"><rect x="${f(m)}" y="${f(m + headH)}" width="${f(availW)}" height="${f(availH)}"/></clipPath>
     <g clip-path="url(#${clipId})">
       <g transform="translate(${f(m - ox)}, ${f(m + headH - oy)})">
-        <path d="${d}" fill="none" stroke="#000" stroke-width="0.5"/>
+        <path d="${d}" fill="none" stroke="#000" stroke-width="${innerD ? '0.3' : '0.5'}"${innerD ? ' stroke-dasharray="2 1.5"' : ''}/>
+        ${innerD ? `<path d="${innerD}" fill="#f3f3f3" stroke="#000" stroke-width="0.5"/>` : ''}${labels}
       </g>
     </g>
     ${tx < nx - 1 ? seam(m + availW, m + headH, m + availW, m + headH + availH) : ''}
@@ -92,6 +97,20 @@ export function outlineSheetHtml(items: PrintItem[], opts: PrintOpts = PRINT_DEF
   .page:last-child { page-break-after: auto; }
   @media screen { body { background: #4b5563; padding: 12px; } .page { background: #fff; margin: 0 auto 12px; box-shadow: 0 2px 10px rgba(0,0,0,.4); } }
 </style></head><body onload="window.focus();window.print()">${pages.join('\n')}</body></html>`;
+}
+
+/** For sheets that need a round trip first: the tab is opened NOW (inside the click, or the popup blocker eats it)
+ *  and filled when `items` arrives. */
+export function printOutlinesWhenReady(items: Promise<PrintItem[]>, opts: PrintOpts = PRINT_DEFAULTS): Promise<boolean> {
+  const win = window.open('', '_blank');
+  if (!win) return Promise.resolve(false);
+  win.document.write('<p style="font-family: sans-serif; padding: 24px">Preparing the sheets…</p>');
+  return items.then((list) => {
+    const html = outlineSheetHtml(list, opts);
+    if (!html) { win.close(); return false; }
+    win.document.open(); win.document.write(html); win.document.close();
+    return true;
+  }).catch(() => { win.close(); return false; });
 }
 
 /** Open the sheets in a new tab and raise the print dialog. Returns false if a popup blocker stopped it. */
